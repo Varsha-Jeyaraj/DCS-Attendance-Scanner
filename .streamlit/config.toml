@@ -1,0 +1,24 @@
+[server]
+headless = true
+maxUploadSize = 15  # MB
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = false
+
+[theme]
+base = "light"
+primaryColor = "#08387f"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f6fa"
+textColor = "#1f2937"
+linkColor = "#08387f"
+borderColor = "#d5dbe5"
+showWidgetBorder = true
+baseRadius = "6px"
+font = "Roboto:https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;600;700&display=swap, sans-serif"
+headingFontWeights = 600

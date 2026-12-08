@@ -1,99 +1,1155 @@
 import streamlit as st
-from dotenv import load_dotenv
-load_dotenv()
-from PIL import Image
-import os
-from sheets_helper import update_attendance
+
+st.set_page_config(page_title="Attendance Scanner | DCS", layout="wide")
+
+import logging
+import time
+from datetime import date, timedelta
+
+import pandas as pd
+from PIL import Image, UnidentifiedImageError
+
+import academics
+import audit
+import auth
+import timetable
+from config import configure_logging, get_secret, to_local
+from db import describe_database, get_engine
+from sheets_helper import SheetError, service_account_email, update_attendance
+from theme import BRAND_HTML, apply_theme, card_page, page_title
 from vision_helper import analyze_attendance_sheet
 
-st.set_page_config(page_title="Attendance Scanner", layout="centered")
+log = logging.getLogger("app")
 
-st.title("📝 Attendance Scanner")
-st.write("Upload a signed attendance sheet, and we'll automatically mark attendance in your Google Sheet.")
+SESSION_TIMEOUT_MINUTES = int(get_secret("SESSION_TIMEOUT_MINUTES", 60))
 
-# Form inputs
-with st.form("attendance_form"):
-    col1, col2 = st.columns(2)
-    course_code = col1.text_input("Course Code (e.g., CSC101S3)")
-    date_val = col2.date_input("Date")
-    
-    col3, col4 = st.columns(2)
-    time_val = col3.time_input("Time")
-    session_type = col4.selectbox("Session Type", ["Theory", "Practical"])
-    
-    uploaded_file = st.file_uploader("Upload Attendance Sheet", type=["jpg", "jpeg", "png", "webp"])
-    
-    submitted = st.form_submit_button("Scan and Analyze")
 
-# 1. Scan and Analyze logic
-if submitted:
-    if not course_code:
-        st.error("Please enter a course code.")
-    elif not uploaded_file:
-        st.error("Please upload an attendance sheet.")
-    else:
-        if not os.environ.get("GEMINI_API_KEY"):
-            st.error("Please set the GEMINI_API_KEY environment variable.")
-            st.stop()
-            
-        with st.spinner("Analyzing image..."):
+@st.cache_resource
+def startup():
+    """Runs once per server process: logging, database tables, first admin, initial courses and staff."""
+    configure_logging()
+    get_engine()
+    log.info("Database: %s", describe_database())
+    auth.ensure_bootstrap_admin()
+    academics.seed_if_empty()
+
+
+try:
+    startup()
+except Exception as e:  # The app cannot work without its database.
+    logging.getLogger("app").exception("Startup failed")
+    st.error(f"The app could not connect to its database. Check DATABASE_URL.\n\n{e}")
+    st.stop()
+
+apply_theme()
+
+
+# ---------------------------------------------------------------- Helpers
+
+def logout(message: str = ""):
+    user = st.session_state.get("user")
+    if user and not message:
+        audit.log(user["email"], "logout", user["email"])
+    st.session_state.clear()
+    if message:
+        st.session_state.login_notice = message
+
+
+def flash(message: str):
+    """Show a confirmation after the next rerun."""
+    st.session_state.flash = message
+
+
+def clear_scan():
+    for key in ("attendance_records", "form_data", "scan_image", "review_editor"):
+        st.session_state.pop(key, None)
+
+
+def fmt_time(value) -> str:
+    local = to_local(value)
+    return local.strftime("%d/%m/%Y %H:%M") if local else "—"
+
+
+def current_user() -> dict:
+    return st.session_state.user
+
+
+# ---------------------------------------------------------------- Sign-in
+
+def login_page():
+    card = card_page("Attendance Scanner", "Sign in with your registered email address.")
+    with card:
+        if "login_notice" in st.session_state:
+            st.info(st.session_state.pop("login_notice"))
+        with st.form("login_form", border=False):
+            email = st.text_input("Email", placeholder="name@univ.jfn.ac.lk", autocomplete="username")
+            password = st.text_input("Password", type="password", autocomplete="current-password")
+            submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+
+        if submitted:
             try:
-                image = Image.open(uploaded_file)
-                attendance_records = analyze_attendance_sheet(image)
-                
-                if not attendance_records:
-                    st.warning("No attendance records detected or failed to parse image.")
-                else:
-                    # Store in session state for verification
-                    st.session_state.attendance_records = attendance_records
-                    st.session_state.form_data = {
-                        "course_code": course_code,
-                        "date": date_val.strftime("%d/%m/%Y"),
-                        "day": date_val.strftime("%a"),
-                        "time": time_val.strftime("%I:%M %p").lstrip('0'), # e.g. 4:00 PM
-                        "session_type": session_type
-                    }
-                    st.rerun()
-                    
-            except Exception as e:
-                st.error(f"An error occurred during analysis: {e}")
+                user = auth.authenticate(email, password)
+            except auth.AuthError as e:
+                st.error(str(e))
+                return
+            except Exception:
+                log.exception("Sign-in failed")
+                st.error("Sign-in is unavailable right now. Please try again shortly.")
+                return
+            st.session_state.user = user
+            st.session_state.last_seen = time.time()
+            st.rerun()
+        st.caption("No account, or forgot your password? Ask the department administrator.")
 
-# 2. Verification UI
-if "attendance_records" in st.session_state:
-    st.divider()
-    st.subheader("🔍 Verification")
-    st.info("Review extracted attendance below. Click 'Verified & Update' to save to Google Sheets.")
-    
-    # Display results
-    st.json(st.session_state.attendance_records)
-    
-    col_v1, col_v2 = st.columns(2)
-    
-    if col_v1.button("✅ Verified & Update Sheets", type="primary"):
-        with st.spinner("Updating Google Sheet..."):
+
+def password_form(key: str, ask_current: bool) -> bool:
+    """New-password form. Returns True once the password has been changed."""
+    with st.form(key, clear_on_submit=True, border=ask_current):
+        current = st.text_input("Current password", type="password") if ask_current else None
+        new_password = st.text_input(
+            "New password", type="password", autocomplete="new-password",
+            help=f"At least {auth.MIN_PASSWORD_LENGTH} characters, mixing letters with numbers or symbols.",
+        )
+        confirm = st.text_input("Confirm new password", type="password", autocomplete="new-password")
+        submitted = st.form_submit_button("Save password", type="primary")
+
+    if not submitted:
+        return False
+    if new_password != confirm:
+        st.error("The new passwords do not match.")
+        return False
+    try:
+        auth.change_password(current_user()["id"], new_password, current_password=current)
+    except auth.AuthError as e:
+        st.error(str(e))
+        return False
+    st.session_state.user["must_change"] = False
+    return True
+
+
+def first_password_page():
+    card = card_page("Choose a password", "You signed in with a one-time password. Set your own to continue.")
+    with card:
+        if password_form("first_password", ask_current=False):
+            flash("Password saved. Welcome!")
+            st.rerun()
+        if st.button("Sign out", type="tertiary"):
+            logout()
+            st.rerun()
+
+
+# ---------------------------------------------------------------- Top bar
+
+def topbar(user, current, missing_count: int = 0):
+    links = [("scan", "Scan"), ("history", "History")]
+    if user["role"] == "admin":
+        links += [("missing", f"Missing ({missing_count})" if missing_count else "Missing"),
+                  ("setup", "Setup"), ("users", "Users"), ("activity", "Activity")]
+
+    # Two rows: brand and account menu, then the page links (six links don't fit beside the brand).
+    with st.container(key="topbar"):
+        brand, account = st.columns([3, 1], vertical_alignment="center")
+        brand.markdown(BRAND_HTML, unsafe_allow_html=True)
+
+        with st.container(horizontal=True, gap="medium", key="topnav"):
+            for slug, label in links:
+                active = current.url_path == PAGES[slug].url_path
+                with st.container(key=f"navon_{slug}" if active else f"nav_{slug}"):
+                    st.page_link(PAGES[slug], label=label)
+
+        with account, st.container(horizontal=True, horizontal_alignment="right"):
+            with st.popover(user["name"], icon=":material/account_circle:"):
+                st.caption("Signed in as")
+                st.markdown(f"**{user['email']}**  \n{user['role'].capitalize()}")
+                st.page_link(PAGES["password"], label="Change password", icon=":material/key:")
+                if st.button("Sign out", icon=":material/logout:", width="stretch"):
+                    logout()
+                    st.switch_page(PAGES["scan"])
+
+
+# ---------------------------------------------------------------- Scan
+
+STREAM_NAMES = {"S": "Direct intake", "G": "Physical Science", "M": "Physical Science", "X": "Level 4X"}
+
+
+def course_label(c: dict) -> str:
+    return f"{c['code']} · {c['title']}"
+
+
+def course_card(course: dict, academic_year: str):
+    lecturers = academics.lecturers_for(course["id"], academic_year) if academic_year else []
+    with st.container(border=True, key="course_card"):
+        st.markdown(f"**{course['title']}**")
+        st.caption(
+            f"{course['code']} · Level {course['level']}{course['stream']} · "
+            f"{STREAM_NAMES.get(course['stream'], course['stream'])} · {course['credits']} credits"
+        )
+        if lecturers:
+            st.markdown(f":material/person: {', '.join(lecturers)}")
+        else:
+            st.caption(f":material/person_off: No lecturer assigned for {academic_year or 'this academic year'}.")
+    return lecturers
+
+
+def scan_form():
+    user = current_user()
+    page_title("Scan attendance", "Upload a photo of a signed attendance sheet. You can check the result before it is saved.")
+
+    term_year, term_sem = academics.get_term()
+    courses = academics.list_courses(active_only=True)
+
+    with st.container(key="narrow"):
+        if not term_year:
+            st.info("The current academic year and semester have not been set. "
+                    + ("Set them under **Setup**." if user["role"] == "admin" else "Ask an administrator to set them."))
+        if not courses:
+            st.warning("No courses have been set up yet. "
+                       + ("Add them under **Setup**." if user["role"] == "admin" else "Ask an administrator to add them."))
+            return
+
+        c1, c2 = st.columns(2)
+        academic_year = c1.text_input("Academic year", value=term_year, placeholder="20xx/20yy",
+                                      help="Filled in from the current term set by an administrator.").strip()
+        semester = c2.selectbox("Semester", academics.SEMESTERS,
+                                index=academics.SEMESTERS.index(term_sem) if term_sem in academics.SEMESTERS else 0,
+                                format_func=lambda v: f"Semester {v}")
+
+        groups = sorted({f"{c['level']}{c['stream']}" for c in courses}, key=lambda g: (g[0], "SGMX".find(g[1])))
+        c1, c2 = st.columns([1, 3])
+        group = c1.selectbox("Level", ["All"] + groups)
+        shown = [c for c in courses if group == "All" or f"{c['level']}{c['stream']}" == group]
+        course = c2.selectbox("Course", shown, index=None, format_func=course_label,
+                              placeholder="Choose or type a course code")
+        year_ok = True
+        try:
+            academics.validate_academic_year(academic_year)
+        except academics.SetupError:
+            year_ok = False
+        lecturer_year = academic_year if year_ok else term_year
+        lecturers = course_card(course, lecturer_year) if course else []
+        sheet_id = ""
+        if course and year_ok:
+            sheet_id = academics.attendance_sheet_for(course["level"], academic_year, semester)
+            if not sheet_id:
+                st.warning(f"No attendance sheet is set for Level {course['level']} in {academic_year} Semester {semester}. "
+                           + ("Add it under **Setup → Academic term**." if user["role"] == "admin"
+                              else "Ask an administrator to add it."))
+
+        c3, c4, c5, c6 = st.columns([3, 3, 3, 2])
+        session_type = c3.selectbox("Session type", ["Theory", "Practical"])
+        date_val = c4.date_input("Date", format="DD/MM/YYYY", max_value=date.today())
+        time_val = c5.time_input("Start time", step=timedelta(minutes=15))
+        hours = c6.number_input("Hours", min_value=1, max_value=4, value=1, step=1,
+                                help="Each hour is one column in the attendance sheet, e.g. 3 for a 9 AM - 12 noon practical.")
+
+        options = academics.lecturer_options(course["id"], lecturer_year) if course and lecturer_year else []
+        if options:
+            taken_by = st.selectbox(
+                "Taken by", options, format_func=lambda m: m["name"] + (f" ({m['short_code']})" if m["short_code"] else ""),
+                help="Written in row 3 of the course tab, as the lecturer's timetable initials.")
+            lecturer_code = taken_by["short_code"] or taken_by["name"]
+        else:
+            lecturer_code = st.text_input("Taken by", placeholder="Initials, e.g. AR, or Visiting",
+                                          help="Written in row 3 of the course tab.").strip()
+
+        uploaded_file = st.file_uploader("Attendance sheet photo", type=["jpg", "jpeg", "png", "webp"])
+        submitted = st.button("Scan sheet", type="primary", icon=":material/document_scanner:")
+
+        if not submitted:
+            return
+        if not year_ok:
+            st.error("Enter the academic year as 20xx/20yy, for example 2025/2026.")
+            return
+        if not course:
+            st.error("Choose a course.")
+            return
+        if not sheet_id:
+            st.error("This level has no attendance sheet for that academic year and semester, so nothing could be saved.")
+            return
+        if not uploaded_file:
+            st.error("Upload a photo of the attendance sheet.")
+            return
+
+        with st.spinner("Reading the sheet..."):
             try:
-                fd = st.session_state.form_data
-                result = update_attendance(
-                    fd["course_code"], 
-                    fd["date"], 
-                    fd["time"], 
-                    fd["day"], 
-                    fd["session_type"], 
-                    st.session_state.attendance_records
-                )
-                if result:
-                    st.success("🎉 Google Sheet updated successfully!")
-                    # Clear session state
-                    del st.session_state.attendance_records
-                    del st.session_state.form_data
-                else:
-                    st.error("Failed to update Google Sheet. Please check the course code.")
-            except Exception as e:
-                st.error(f"Update error: {e}")
-                
-    if col_v2.button("❌ Cancel"):
-        if "attendance_records" in st.session_state:
-            del st.session_state.attendance_records
-        if "form_data" in st.session_state:
-            del st.session_state.form_data
+                records = analyze_attendance_sheet(Image.open(uploaded_file))
+            except UnidentifiedImageError:
+                st.error("That file is not an image we can read. Upload a JPG, PNG or WebP photo.")
+                return
+            except Exception:
+                log.exception("Scan failed")
+                st.error("The sheet could not be read right now. Please try again in a moment.")
+                return
+
+        if not records:
+            st.warning("No attendance records were found in this photo. Try a clearer, well-lit photo.")
+            return
+
+        st.session_state.attendance_records = records
+        st.session_state.scan_image = uploaded_file.getvalue()
+        st.session_state.form_data = {
+            "course_code": course["code"],
+            "course_title": course["title"],
+            "group": academics.group_label(course["level"], course["stream"]),
+            "sheet_id": sheet_id,
+            "lecturers": lecturers,
+            "lecturer_code": lecturer_code,
+            "start_time": time_val,
+            "hours": int(hours),
+            "academic_year": academic_year,
+            "semester": semester,
+            "session_date": date_val,
+            "date": date_val.strftime("%d/%m/%Y"),
+            "day": date_val.strftime("%a"),
+            "time": time_val.strftime("%I:%M %p").lstrip("0"),  # e.g. 4:00 PM
+            "session_type": session_type,
+        }
         st.rerun()
+
+
+def review_page():
+    fd = st.session_state.form_data
+    subtitle = (
+        f"{fd['course_code']} {fd['course_title']} &middot; {fd['academic_year']} Semester {fd['semester']}<br>"
+        f"{fd['session_type']} &middot; {fd['day']} {fd['date']} &middot; {fd['time']}"
+        f" &middot; {fd['hours']} hour{'s' if fd['hours'] > 1 else ''}"
+    )
+    if fd["lecturer_code"]:
+        subtitle += f" &middot; {fd['lecturer_code']}"
+    page_title("Review attendance", subtitle)
+
+    previous = [
+        s for s in audit.list_submissions(fd["course_code"], fd["session_date"], fd["session_date"])
+        if s["session_time"] == fd["time"]
+    ]
+    if previous:
+        p = previous[0]
+        st.warning(
+            f"This session was already saved by {p['saved_by']} on {fmt_time(p['saved_at'])}. "
+            "Saving again will overwrite the statuses in that column."
+        )
+
+    table = pd.DataFrame(
+        [
+            {"Reg. No.": reg, "Status": "Present" if status == "P" else "Absent"}
+            for reg, status in sorted(st.session_state.attendance_records.items())
+        ]
+    )
+
+    photo_col, table_col = st.columns([5, 6], gap="large")
+    with photo_col:
+        st.image(st.session_state.scan_image, caption="Uploaded sheet")
+    with table_col:
+        summary = st.container()
+        edited = st.data_editor(
+            table,
+            key="review_editor",
+            hide_index=True,
+            width="stretch",
+            disabled=["Reg. No."],
+            column_config={
+                "Status": st.column_config.SelectboxColumn(options=["Present", "Absent"], required=True),
+            },
+        )
+        present = int((edited["Status"] == "Present").sum())
+        with summary:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Students", len(edited))
+            m2.metric("Present", present)
+            m3.metric("Absent", len(edited) - present)
+        st.caption("Compare with the photo and click a status to correct it before saving.")
+
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            discard = st.button("Discard")
+            save = st.button("Save to Google Sheet", type="primary", icon=":material/check:")
+
+    if discard:
+        clear_scan()
+        st.rerun()
+    if save:
+        save_attendance(fd, {row["Reg. No."]: "P" if row["Status"] == "Present" else "Ab" for _, row in edited.iterrows()})
+
+
+def save_attendance(fd: dict, records: dict):
+    user = current_user()
+    with st.spinner("Saving to Google Sheet..."):
+        try:
+            result = update_attendance(
+                sheet_id=fd["sheet_id"], group=fd["group"],
+                course_code=fd["course_code"], course_title=fd["course_title"],
+                academic_year=fd["academic_year"], semester=fd["semester"],
+                session_type=fd["session_type"], lecturer=fd["lecturer_code"],
+                session_date=fd["session_date"], start_time=fd["start_time"], hours=fd["hours"],
+                attendance_records=records,
+            )
+        except SheetError as e:
+            st.error(str(e))
+            return
+        except Exception:
+            log.exception("Saving to Google Sheets failed")
+            st.error("Could not reach Google Sheets. Nothing was saved; please try again.")
+            return
+
+    try:
+        audit.save_submission(
+            course_code=fd["course_code"],
+            session_type=fd["session_type"],
+            session_date=fd["session_date"],
+            session_time=fd["time"],
+            hours=fd["hours"],
+            academic_year=fd["academic_year"],
+            semester=fd["semester"],
+            records=records,
+            unmatched=result["unmatched"],
+            saved_by=user["email"],
+        )
+    except Exception:
+        # The sheet is already updated; don't make the user save twice.
+        log.exception("Attendance saved to the sheet but not recorded in the database")
+
+    refresh_missing()
+    clear_scan()
+    if result["unmatched"]:
+        st.session_state.unmatched_notice = (result["tab"], result["unmatched"])
+    flash(f"Attendance saved for {fd['course_code']} ({fd['date']}) in the '{result['tab']}' tab"
+          + (", which was created with the students on this sheet." if result["created"] else "."))
+    st.rerun()
+
+
+def unmatched_notice():
+    if "unmatched_notice" not in st.session_state:
+        return
+    course, regs = st.session_state.unmatched_notice
+    with st.container(key="narrow_notice"):
+        st.warning(
+            f"{len(regs)} registration number(s) were not found in the '{course}' tab and were not saved: "
+            + ", ".join(regs)
+            + ". Add them to the sheet or check how they were read, then scan again."
+        )
+        if st.button("Dismiss", type="tertiary"):
+            del st.session_state.unmatched_notice
+            st.rerun()
+
+
+# ---------------------------------------------------------------- History
+
+def history_page():
+    user = current_user()
+    page_title("History", "Attendance saved through this app.")
+
+    c0, c1, c2, c3 = st.columns([2, 3, 2, 2])
+    years = audit.academic_years()
+    year = c0.selectbox("Academic year", ["All years"] + years)
+    courses = audit.course_codes()
+    course = c1.selectbox("Course", ["All courses"] + courses)
+    start = c2.date_input("From", value=date.today() - timedelta(days=180), format="DD/MM/YYYY")
+    end = c3.date_input("To", value=date.today(), format="DD/MM/YYYY")
+    mine_only = user["role"] != "admin" or st.toggle("Only sessions I saved", value=False)
+
+    rows = audit.list_submissions(
+        course_code=None if course == "All courses" else course,
+        start=start, end=end,
+        saved_by=user["email"] if mine_only else None,
+        academic_year=None if year == "All years" else year,
+    )
+    if not rows:
+        st.info("No saved attendance matches these filters.")
+        return
+
+    table = pd.DataFrame(
+        [
+            {
+                "Year": r["academic_year"],
+                "Sem.": r["semester"],
+                "Course": r["course_code"],
+                "Type": r["session_type"],
+                "Date": r["session_date"].strftime("%d/%m/%Y"),
+                "Time": r["session_time"],
+                "Present": r["present"],
+                "Absent": r["absent"],
+                "Not in sheet": len(r["unmatched"].split(", ")) if r["unmatched"] else 0,
+                "Saved by": r["saved_by"],
+                "Saved at": fmt_time(r["saved_at"]),
+            }
+            for r in rows
+        ]
+    )
+    event = st.dataframe(
+        table, hide_index=True, width="stretch",
+        on_select="rerun", selection_mode="single-row", key="history_table",
+        column_config={
+            "Sem.": st.column_config.TextColumn(width="small"),
+            "Type": st.column_config.TextColumn(width="small"),
+            "Present": st.column_config.NumberColumn(width="small"),
+            "Absent": st.column_config.NumberColumn(width="small"),
+            "Not in sheet": st.column_config.NumberColumn(width="small"),
+        },
+    )
+    st.download_button(
+        "Download CSV", table.to_csv(index=False).encode("utf-8"),
+        file_name="attendance_history.csv", mime="text/csv", icon=":material/download:",
+    )
+
+    selected = event.selection.rows
+    if not selected:
+        st.caption("Select a row to see each student's status.")
+        return
+    sub = rows[selected[0]]
+    st.markdown(f"**{sub['course_code']} · {sub['session_type']} · {sub['session_date']:%d/%m/%Y} {sub['session_time']}**")
+    if sub["unmatched"]:
+        st.caption(f"Not found in the sheet (not saved there): {sub['unmatched']}")
+    marks = pd.DataFrame(
+        [{"Reg. No.": m["reg_no"], "Status": "Present" if m["status"] == "P" else "Absent"}
+         for m in audit.submission_marks(sub["id"])]
+    )
+    st.dataframe(marks, hide_index=True, width="stretch")
+
+
+# ---------------------------------------------------------------- Missing attendance (admins)
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_missing_report():
+    return timetable.missing_report()
+
+
+def refresh_missing(reload_timetable: bool = False):
+    cached_missing_report.clear()
+    if reload_timetable:
+        timetable._cache.clear()
+
+
+def missing_page(report: dict):
+    if report["status"] != "ok":
+        page_title("Missing attendance")
+        st.info(f"{report['message']} An admin can set this under **Setup → Academic term**." if report["status"] != "error"
+                else report["message"])
+        return
+
+    cutoff = report["cutoff"]
+    page_title(
+        "Missing attendance",
+        f"Timetabled sessions from {report['start_date']:%d/%m/%Y} to {cutoff:%a %d/%m/%Y, %I:%M %p} "
+        f"with no attendance saved &middot; {report['academic_year']} Semester {report['semester']}",
+    )
+    for w in report["warnings"]:
+        st.warning(w)
+
+    missing = report["missing"]
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Missing", len(missing))
+    m2.metric("Sessions so far", report["expected_count"])
+    m3.metric("Recorded or not held", report["expected_count"] - len(missing))
+
+    with st.container(horizontal=True):
+        if st.button("Refresh", icon=":material/refresh:"):
+            refresh_missing(reload_timetable=True)
+            st.rerun()
+
+    if missing:
+        groups = sorted({g for m in missing for g in m["groups"]}, key=lambda g: (g[0], "SGMX".find(g[1])))
+        group = st.segmented_control("Level", ["All"] + groups, default="All", key="missing_group") or "All"
+        shown = [m for m in missing if group == "All" or group in m["groups"]]
+        table = pd.DataFrame([
+            {"Date": m["date"].strftime("%d/%m/%Y"), "Day": m["date"].strftime("%a"), "Time": m["time"],
+             "Timetable": m["label"], "Course": m["courses"], "Title": m["titles"], "Lecturer": m["lecturer_name"]}
+            for m in shown
+        ])
+        event = st.dataframe(table, hide_index=True, width="stretch", on_select="rerun",
+                             selection_mode="multi-row", key=f"missing_table_{group}",
+                             column_config={"Day": st.column_config.TextColumn(width="small"),
+                                            "Time": st.column_config.TextColumn(width="small")})
+        st.download_button("Download CSV", table.to_csv(index=False).encode("utf-8"),
+                           file_name=f"missing_attendance_{cutoff:%Y-%m-%d}.csv", mime="text/csv",
+                           icon=":material/download:")
+
+        selected = [shown[i] for i in event.selection.rows]
+        st.markdown("**Sessions that did not take place**")
+        st.caption("Select rows above, then mark them as not held (for example cancelled or rescheduled). "
+                   "They will no longer be reported.")
+        c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
+        reason = c1.text_input("Reason", placeholder="e.g. Lecture cancelled", key="not_held_reason")
+        if c2.button(f"Mark {len(selected)} as not held", disabled=not selected, width="stretch"):
+            timetable.add_exemptions([(m["date"], m["label"], m["time"]) for m in selected],
+                                     reason.strip() or "Not held", current_user()["email"])
+            refresh_missing()
+            flash(f"Marked {len(selected)} session(s) as not held.")
+            st.rerun()
+    else:
+        st.success("All timetabled sessions so far have attendance saved.")
+
+    if report["unresolved"]:
+        with st.expander(f"Timetable entries not checked ({len(report['unresolved'])})"):
+            st.caption("These can't be matched to a course, so their attendance isn't checked. Give the lecturer "
+                       "timetable initials (Setup → Staff) and assign them to the course (Setup → Course lecturers).")
+            st.dataframe(pd.DataFrame([{"Entry": k, "Why": v} for k, v in sorted(report["unresolved"].items())]),
+                         hide_index=True, width="stretch")
+
+    holiday_form()
+    exemptions_list(report["start_date"])
+
+
+def holiday_form():
+    st.markdown("**Holidays and days without classes**")
+    with st.form("holiday_form", border=False, clear_on_submit=True):
+        c1, c2, c3 = st.columns([2, 3, 2], vertical_alignment="bottom")
+        day = c1.date_input("Date", format="DD/MM/YYYY")
+        reason = c2.text_input("Reason", placeholder="e.g. Poya day, university closed")
+        if c3.form_submit_button("Mark day as no classes", width="stretch"):
+            timetable.add_exemptions([(day, "*", "")], reason.strip() or "No classes", current_user()["email"])
+            refresh_missing()
+            flash(f"{day:%d/%m/%Y} marked as a day without classes.")
+            st.rerun()
+
+
+def exemptions_list(start: date):
+    exemptions = timetable.list_exemptions(start)
+    if not exemptions:
+        return
+    with st.expander(f"Marked as not held ({len(exemptions)})"):
+        for e in exemptions:
+            c1, c2 = st.columns([5, 1], vertical_alignment="center")
+            what = "All classes" if e["course_code"] == "*" else f"{e['start_time']} · {e['course_code']}"
+            c1.markdown(f"{e['session_date']:%a %d/%m/%Y} &middot; **{what}** &middot; {e['reason']} "
+                        f"<span style='color:#6b7280'>({e['created_by']})</span>", unsafe_allow_html=True)
+            if c2.button("Undo", key=f"undo_exempt_{e['id']}", type="tertiary"):
+                timetable.remove_exemption(e["id"], current_user()["email"])
+                refresh_missing()
+                st.rerun()
+
+
+# ---------------------------------------------------------------- Setup (admins)
+
+def _editor_changes(original: pd.DataFrame, edited: pd.DataFrame) -> tuple[list[dict], list[int]]:
+    """Rows to save (new rows have id None) and ids of deleted rows, from a data editor."""
+    rows = []
+    for row in edited.to_dict("records"):
+        rid = row.get("id")
+        row["id"] = int(rid) if pd.notna(rid) else None
+        rows.append(row)
+    kept = {r["id"] for r in rows if r["id"]}
+    deleted = [int(i) for i in original["id"] if int(i) not in kept]
+    return rows, deleted
+
+
+@st.dialog("Confirm deletion")
+def confirm_delete_dialog(what: str, count: int, on_confirm):
+    st.write(f"Delete {count} {what}? Their lecturer assignments are deleted too. "
+             "Saved attendance history is not affected.")
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        if st.button("Cancel"):
+            st.rerun()
+        if st.button("Delete and save", type="primary"):
+            on_confirm()
+            st.rerun()
+
+
+def _save_with_feedback(save_fn, rows, deleted, what):
+    def run():
+        try:
+            flash(f"{what.capitalize()} saved: {save_fn(rows, deleted, current_user()['email'])}")
+            refresh_missing()
+        except academics.SetupError as e:
+            st.session_state.setup_error = str(e)
+        except Exception:
+            log.exception("Saving %s failed", what)
+            st.session_state.setup_error = f"Could not save the {what}. Check for duplicate codes and try again."
+    if deleted:
+        confirm_delete_dialog(what, len(deleted), run)
+    else:
+        run()
+        st.rerun()
+
+
+def term_tab():
+    user = current_user()
+    year, sem = academics.get_term()
+    details = academics.get_term_details(year, sem)
+    sa_email = service_account_email() or "the app’s service account"
+    st.markdown("The academic year and semester are filled in automatically on the scan form until you change them here.")
+    if year:
+        st.markdown(f"Current term: **{year}, Semester {sem}**")
+    with st.form("term_form", border=True):
+        c1, c2 = st.columns(2)
+        new_year = c1.text_input("Academic year", value=year, placeholder="20xx/20yy")
+        new_sem = c2.selectbox("Semester", academics.SEMESTERS, format_func=lambda v: f"Semester {v}",
+                               index=academics.SEMESTERS.index(sem) if sem in academics.SEMESTERS else 0)
+        c3, c4 = st.columns(2)
+        start = c3.date_input("Semester starts", value=details["start_date"], format="DD/MM/YYYY",
+                              help="Missing attendance is checked from this date.")
+        end = c4.date_input("Semester ends (optional)", value=details["end_date"], format="DD/MM/YYYY")
+        sheet = st.text_input(
+            "Timetable Google Sheet ID", value=details["timetable_sheet"],
+            placeholder="e.g. 1AbCdEf... (a full link also works)",
+            help="The part of the sheet's link between /d/ and /edit. The app reads the sheet as it is now, so "
+                 f"keep editing the same sheet during the semester. Share it with {sa_email} (Viewer is enough).",
+        )
+        tabs = st.text_input("Timetable tabs to read", value=details["timetable_tabs"], placeholder="All tabs",
+                             help="Tab names separated by commas, e.g. Level 1S, Level 2S. Leave empty to read every tab.")
+
+        st.markdown("**Attendance sheets**")
+        st.caption("A Google Sheet per level for this semester, with a tab per course (e.g. `CSC203S2`) and a "
+                   f"summary tab per stream (e.g. `2S _Summary`); missing tabs are created. Share each with {sa_email} as Editor.")
+        attendance_sheets = {}
+        for i, level in enumerate(academics.LEVELS):
+            if i % 2 == 0:
+                cols = st.columns(2)  # a row per two levels, so they read 1, 2 / 3, 4
+            attendance_sheets[level] = cols[i % 2].text_input(
+                f"Level {level} sheet ID", value=details["attendance_sheets"][level],
+                placeholder="Sheet ID or link")
+        save = st.form_submit_button("Save term", type="primary")
+    if save:
+        try:
+            academics.save_term_details(new_year, new_sem, start, end, timetable.sheet_id(sheet), tabs,
+                                        attendance_sheets, user["email"])
+            academics.set_term(new_year, new_sem, user["email"])
+            refresh_missing(reload_timetable=True)
+            flash(f"Current term set to {new_year.strip()}, Semester {new_sem}.")
+            st.rerun()
+        except academics.SetupError as e:
+            st.error(str(e))
+
+    c1, c2 = st.columns(2)
+    if year:
+        nxt_year, nxt_sem = academics.next_term(year, sem)
+        if c1.button(f"Move to next term: {nxt_year}, Semester {nxt_sem}", icon=":material/skip_next:"):
+            academics.set_term(nxt_year, nxt_sem, user["email"])
+            refresh_missing()
+            flash(f"Current term set to {nxt_year}, Semester {nxt_sem}. Set its start date, timetable and attendance sheets.")
+            st.rerun()
+    checks = c2.button("Check attendance sheets", icon=":material/fact_check:",
+                       disabled=not any(details["attendance_sheets"].values()))
+    if checks:
+        check_attendance_sheets(details["attendance_sheets"])
+
+    st.divider()
+    st.markdown("**Missing-attendance check**")
+    with st.form("reminder_form", border=False):
+        c1, c2 = st.columns([2, 3], vertical_alignment="bottom")
+        at = c1.time_input("Check every day at", value=academics.get_reminder_time(), step=timedelta(minutes=15))
+        if c2.form_submit_button("Save time"):
+            academics.set_reminder_time(at, user["email"])
+            refresh_missing()
+            flash(f"Missing attendance will be checked daily at {timetable.format_time(at)}.")
+            st.rerun()
+    st.caption("At this time each day, the **Missing** page lists every timetabled session from the start of the "
+               "semester up to that moment that has no attendance saved.")
+
+    if details["timetable_sheet"]:
+        if st.button("Check timetable", icon=":material/calendar_month:"):
+            timetable_preview(details, year)
+
+
+def check_attendance_sheets(sheets: dict):
+    """Open each level's sheet and list the offered courses that have no tab yet."""
+    from sheets_helper import describe_sheet, find_course_tab, find_summary_tab
+
+    courses = academics.list_courses(active_only=True)
+    for level, sheet_id in sheets.items():
+        level_courses = [c for c in courses if c["level"] == level]
+        if not sheet_id:
+            if level_courses:
+                st.warning(f"**Level {level}**: no attendance sheet set, so its attendance can't be saved.")
+            continue
+        try:
+            info = describe_sheet(sheet_id)
+        except SheetError as e:
+            st.error(f"**Level {level}**: {e}")
+            continue
+        missing = [c["code"] for c in level_courses if not find_course_tab(info["tabs"], c["code"])]
+        streams = sorted({academics.group_label(c["level"], c["stream"]) for c in level_courses})
+        no_summary = [g for g in streams if not find_summary_tab(info["tabs"], g)]
+        notes = ([f"course tabs for {', '.join(missing)}"] if missing else []) +                 ([f"summary tabs for {', '.join(no_summary)}"] if no_summary else [])
+        message = f"**Level {level}** opens *{info['title']}* ({len(info['tabs'])} tabs)."
+        if notes:
+            st.info(message + " Created on the first save: " + "; ".join(notes) + ".")
+        else:
+            st.success(message + " Every offered course has a tab.")
+
+
+def timetable_preview(details: dict, academic_year: str):
+    try:
+        entries, warnings = timetable.read_timetable(details["timetable_sheet"], details["timetable_tabs"], force=True)
+    except Exception as e:
+        log.warning("Timetable check failed: %s", e)
+        st.error("Could not open the timetable sheet. Check the sheet ID, and that the sheet is shared with "
+                 f"{service_account_email() or 'the app’s service account'}.")
+        return
+    if not entries:
+        for w in warnings:
+            st.warning(w)
+        st.error("No classes were found in the timetable.")
+        return
+
+    courses = {c["code"]: c for c in academics.list_courses()}
+    by_initials = academics.courses_by_initials(academic_year)
+    names = academics.staff_initials()
+    rows, problems = [], 0
+    for e in entries:
+        candidates, reason = timetable.resolve(e, courses, by_initials)
+        problems += not candidates
+        rows.append({
+            "Day": timetable.DAYS[e.day], "Start": timetable.format_time(e.start_time), "Timetable": e.label,
+            "Lecturer": names.get(e.lecturer.upper(), "—" if not e.lecturer else f"{e.lecturer}?"),
+            "Course": " / ".join(candidates) or "—",
+            "Problem": reason,
+        })
+    if problems:
+        st.warning(f"Found {len(entries)} weekly classes; {problems} can't be matched to a course yet, so they "
+                   "won't be checked. Give staff their timetable initials (Staff tab) and assign them to courses "
+                   f"for {academic_year} (Course lecturers tab).")
+    else:
+        st.success(f"Found {len(entries)} weekly classes, all matched to courses.")
+    with st.expander(f"Other notes ({len(warnings)})") if warnings else st.container():
+        for w in warnings:
+            st.caption(w)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                 column_config={"Day": st.column_config.TextColumn(width="small"),
+                                "Start": st.column_config.TextColumn(width="small")})
+
+
+def courses_tab():
+    groups = academics.course_groups()
+    st.markdown("Course codes end in the stream letter and the credits, e.g. **CSC101S3** is Level 1, stream S, 3 credits. "
+                "Untick **Offered** to hide a course from the scan form without deleting it.")
+    group = st.segmented_control("Level", ["All"] + groups, default="All", key="course_group") or "All"
+    courses = [c for c in academics.list_courses()
+               if group == "All" or academics.group_label(c["level"], c["stream"]) == group]
+    original = pd.DataFrame(courses, columns=["id", "code", "title", "level", "stream", "credits", "is_active"])
+    default_level = int(group[0]) if group != "All" else None
+    default_stream = group[1] if group != "All" else None
+    edited = st.data_editor(
+        original, key=f"courses_editor_{group}", hide_index=True, width="stretch", num_rows="dynamic",
+        column_config={
+            "id": None,
+            "code": st.column_config.TextColumn("Code", required=True, max_chars=16, width="small"),
+            "title": st.column_config.TextColumn("Title", required=True, width="large"),
+            "level": st.column_config.SelectboxColumn("Level", options=[1, 2, 3, 4], required=True,
+                                                      default=default_level, width="small"),
+            "stream": st.column_config.SelectboxColumn("Stream", options=list(academics.STREAMS), required=True,
+                                                       default=default_stream, width="small"),
+            "credits": st.column_config.NumberColumn("Credits", min_value=0, max_value=12, step=1, default=0, width="small"),
+            "is_active": st.column_config.CheckboxColumn("Offered", default=True, width="small"),
+        },
+    )
+    st.caption("Add a course with the + row at the bottom of the table; delete by selecting rows and pressing the bin icon. "
+               "Changes are kept only when you click Save.")
+    if st.button("Save courses", type="primary", key="save_courses"):
+        rows, deleted = _editor_changes(original, edited)
+        _save_with_feedback(academics.save_courses, rows, deleted, "courses")
+
+
+def staff_tab():
+    st.markdown("Academic staff who can be assigned to courses. **Initials** are how the person appears in the "
+                "timetable. Untick **Current** for someone who has left, so they're no longer offered for new assignments.")
+    staff = academics.list_staff()
+    original = pd.DataFrame(staff, columns=["id", "title", "name", "short_code", "designation", "category", "email",
+                                            "is_active"])
+    edited = st.data_editor(
+        original, key="staff_editor", hide_index=True, width="stretch", num_rows="dynamic",
+        column_config={
+            "id": None,
+            "title": st.column_config.SelectboxColumn(
+                "Title", options=["Prof.", "Dr.", "Dr. (Mrs.)", "Dr. (Ms.)", "Mr.", "Mrs.", "Ms.", "Miss"], width="small"),
+            "name": st.column_config.TextColumn("Name", required=True),
+            "short_code": st.column_config.TextColumn(
+                "Initials", max_chars=8, width="small",
+                help="As written in the timetable, e.g. AR, EYAC, SSh. Used to match timetable classes to courses."),
+            "designation": st.column_config.TextColumn("Designation", width="large"),
+            "category": st.column_config.SelectboxColumn("Category", options=academics.seed_data.STAFF_CATEGORIES,
+                                                         required=True, default="Lecturer"),
+            "email": st.column_config.TextColumn("Email"),
+            "is_active": st.column_config.CheckboxColumn("Current", default=True, width="small"),
+        },
+    )
+    if st.button("Save staff", type="primary", key="save_staff"):
+        rows, deleted = _editor_changes(original, edited)
+        _save_with_feedback(academics.save_staff, rows, deleted, "staff")
+
+
+def lecturers_tab():
+    user = current_user()
+    term_year, _ = academics.get_term()
+    years = sorted({y for y in [term_year, *academics.assignment_years()] if y}, reverse=True)
+    if term_year:
+        nxt = academics.next_term(term_year, "2")[0]
+        years = sorted(set(years) | {nxt}, reverse=True)
+    if not years:
+        st.info("Set the current academic year in the **Academic term** tab first.")
+        return
+
+    st.markdown("Who teaches each course in an academic year. A course can have more than one lecturer.")
+    c1, c2 = st.columns([2, 3])
+    year = c1.selectbox("Academic year", years, index=years.index(term_year) if term_year in years else 0)
+    groups = academics.course_groups()
+    group = c2.segmented_control("Level", ["All"] + groups, default="All", key="lect_group") or "All"
+
+    courses = [c for c in academics.list_courses()
+               if group == "All" or academics.group_label(c["level"], c["stream"]) == group]
+    assigned = academics.lecturers_by_course(year)
+    st.dataframe(
+        pd.DataFrame([
+            {"Code": c["code"], "Title": c["title"],
+             "Lecturers": ", ".join(m["name"] for m in assigned.get(c["id"], [])) or "—",
+             "Offered": "Yes" if c["is_active"] else "No"}
+            for c in courses
+        ]),
+        hide_index=True, width="stretch", height=min(400, 38 + 35 * max(len(courses), 1)),
+        column_config={"Code": st.column_config.TextColumn(width="small"),
+                       "Offered": st.column_config.TextColumn(width="small")},
+    )
+
+    st.markdown("**Assign lecturers**")
+    if not courses:
+        return
+    staff = academics.list_staff()
+    staff_by_id = {m["id"]: m for m in staff}
+    course = st.selectbox("Course", courses, format_func=course_label, key="assign_course")
+    current_ids = [m["id"] for m in assigned.get(course["id"], [])]
+    options = [m["id"] for m in staff if m["is_active"] or m["id"] in current_ids]
+    with st.form(f"assign_{course['id']}_{year}", border=False):
+        chosen = st.multiselect(f"Lecturers for {course['code']} in {year}", options, default=current_ids,
+                                format_func=lambda i: staff_by_id[i]["display_name"], placeholder="Choose staff")
+        if st.form_submit_button("Save lecturers", type="primary"):
+            academics.set_course_lecturers(course["id"], year, chosen, user["email"])
+            refresh_missing()
+            flash(f"Lecturers saved for {course['code']} ({year}).")
+            st.rerun()
+
+    others = [y for y in academics.assignment_years() if y != year]
+    if others:
+        st.markdown("**Copy from another year**")
+        c1, c2 = st.columns([2, 3], vertical_alignment="bottom")
+        source = c1.selectbox("Copy all lecturers from", others, key="copy_from")
+        if c2.button(f"Copy {source} into {year}"):
+            n = academics.copy_lecturers(source, year, user["email"])
+            refresh_missing()
+            flash(f"Copied {n} assignment(s) from {source} to {year}.")
+            st.rerun()
+        st.caption("Copying adds to what's already assigned; it never removes anyone.")
+
+
+def setup_page():
+    page_title("Setup", "Academic term, courses, staff, and who teaches each course.")
+    if "setup_error" in st.session_state:
+        st.error(st.session_state.pop("setup_error"))
+    # The open tab is kept in the URL, e.g. /setup?tab=Courses
+    term, courses, staff, lecturers = st.tabs(["Academic term", "Courses", "Staff", "Course lecturers"],
+                                              key="tab", bind="query-params", on_change="rerun")
+    with term:
+        term_tab()
+    with courses:
+        courses_tab()
+    with staff:
+        staff_tab()
+    with lecturers:
+        lecturers_tab()
+
+
+# ---------------------------------------------------------------- Users
+
+@st.dialog("One-time password")
+def show_password_dialog(email: str, password: str):
+    st.write(f"Give this password to **{email}**. It will not be shown again.")
+    st.code(password, language=None)
+    st.caption("They will choose their own password the first time they sign in.")
+    if st.button("Done", type="primary", width="stretch"):
+        st.rerun()
+
+
+@st.dialog("Disable user")
+def confirm_disable_dialog(target: dict):
+    user = current_user()
+    st.write(f"Disable **{target['email']}**? They will be signed out and unable to sign in until re-enabled. "
+             "Their saved attendance and activity are kept.")
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        if st.button("Cancel"):
+            st.rerun()
+        if st.button("Disable", type="primary"):
+            try:
+                auth.set_active(target["id"], False, user["id"], user["email"])
+                flash(f"Disabled {target['email']}.")
+            except auth.AuthError as e:
+                flash(str(e))
+            st.rerun()
+
+
+def user_status(u: dict) -> str:
+    if not u["is_active"]:
+        return "Disabled"
+    if u["locked"]:
+        return "Locked (too many attempts)"
+    if u["must_change"]:
+        return "Awaiting first sign-in"
+    return "Active"
+
+
+def users_page():
+    user = current_user()
+    page_title("Users", "People who can sign in. New users receive a one-time password to give them.")
+
+    with st.form("add_user_form", clear_on_submit=True):
+        c1, c2, c3, c4 = st.columns([4, 3, 2, 2], vertical_alignment="bottom")
+        email = c1.text_input("Email address", placeholder="name@univ.jfn.ac.lk")
+        name = c2.text_input("Name", placeholder="Optional")
+        role = c3.selectbox("Role", ["User", "Admin"])
+        submitted = c4.form_submit_button("Add user", type="primary", width="stretch")
+    if submitted:
+        try:
+            password = auth.add_user(email, name, role.lower(), user["email"])
+            show_password_dialog(auth.normalize_email(email), password)
+        except auth.AuthError as e:
+            st.error(str(e))
+
+    users = auth.list_users()
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Email": u["email"],
+                    "Name": u["name"],
+                    "Role": u["role"].capitalize(),
+                    "Status": user_status(u),
+                    "Last sign-in": fmt_time(u["last_login_at"]),
+                }
+                for u in users
+            ]
+        ),
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Email": st.column_config.TextColumn(width="medium"),
+            "Role": st.column_config.TextColumn(width="small"),
+            "Status": st.column_config.TextColumn(width="medium"),
+        },
+    )
+
+    st.markdown("**Manage a user**")
+    by_email = {u["email"]: u for u in users}
+    c1, c2, c3, c4 = st.columns([4, 2, 2, 2], vertical_alignment="bottom")
+    target = by_email[c1.selectbox("User", list(by_email), label_visibility="collapsed")]
+    is_self = target["id"] == user["id"]
+
+    if c2.button("Reset password", width="stretch", disabled=not target["is_active"]):
+        show_password_dialog(target["email"], auth.reset_password(target["id"], user["email"]))
+
+    new_role = "user" if target["role"] == "admin" else "admin"
+    if c3.button(f"Make {new_role}", width="stretch", disabled=is_self):
+        try:
+            auth.set_role(target["id"], new_role, user["id"], user["email"])
+            flash(f"{target['email']} is now {'an admin' if new_role == 'admin' else 'a user'}.")
+            st.rerun()
+        except auth.AuthError as e:
+            st.error(str(e))
+
+    if target["is_active"]:
+        if c4.button("Disable", width="stretch", disabled=is_self):
+            confirm_disable_dialog(target)
+    elif c4.button("Enable", width="stretch"):
+        auth.set_active(target["id"], True, user["id"], user["email"])
+        flash(f"Enabled {target['email']}.")
+        st.rerun()
+    if is_self:
+        st.caption("You can't change your own role or disable your own account.")
+
+
+# ---------------------------------------------------------------- Activity
+
+def activity_page():
+    page_title("Activity", "Sign-ins, account changes and saved attendance, newest first.")
+    labels = {"All activity": None} | {label: key for key, label in audit.ACTION_LABELS.items()}
+    c1, c2, _ = st.columns([3, 3, 2])
+    action = labels[c1.selectbox("Show", list(labels))]
+    actor = c2.text_input("By (email)", placeholder="Anyone").strip().lower() or None
+
+    events = audit.recent_events(limit=500, action=action, actor=actor)
+    if not events:
+        st.info("No activity matches these filters.")
+        return
+    table = pd.DataFrame(
+        [
+            {"When": fmt_time(e["time"]), "Who": e["actor"], "What": e["action"], "Subject": e["target"], "Details": e["details"]}
+            for e in events
+        ]
+    )
+    st.dataframe(table, hide_index=True, width="stretch")
+    st.download_button(
+        "Download CSV", table.to_csv(index=False).encode("utf-8"),
+        file_name="activity_log.csv", mime="text/csv", icon=":material/download:",
+    )
+
+
+# ---------------------------------------------------------------- Change password
+
+def change_password_page():
+    page_title("Change password")
+    with st.container(key="narrow"):
+        if password_form("change_password", ask_current=True):
+            flash("Password changed.")
+            st.switch_page(PAGES["scan"])
+
+
+# ---------------------------------------------------------------- Main
+
+def scan_page():
+    if "attendance_records" in st.session_state:
+        review_page()
+    else:
+        unmatched_notice()
+        scan_form()
+
+
+def missing_route():
+    missing_page(cached_missing_report())
+
+
+# Every page has its own address: /, /history, /missing, /setup, /users, /activity, /password.
+PAGES = {
+    "scan": st.Page(scan_page, title="Scan", url_path="scan", default=True),
+    "history": st.Page(history_page, title="History", url_path="history"),
+    "missing": st.Page(missing_route, title="Missing", url_path="missing"),
+    "setup": st.Page(setup_page, title="Setup", url_path="setup"),
+    "users": st.Page(users_page, title="Users", url_path="users"),
+    "activity": st.Page(activity_page, title="Activity", url_path="activity"),
+    "password": st.Page(change_password_page, title="Change password", url_path="password"),
+}
+ADMIN_PAGES = ("missing", "setup", "users", "activity")
+
+
+def main():
+    user = st.session_state.get("user")
+    if not user:
+        # Keep the requested address, so the page opens after signing in.
+        st.navigation(list(PAGES.values()), position="hidden")
+        login_page()
+        return
+
+    # Sign out after a period of inactivity.
+    now = time.time()
+    if now - st.session_state.get("last_seen", now) > SESSION_TIMEOUT_MINUTES * 60:
+        logout("You were signed out after a period of inactivity.")
+        st.rerun()
+    st.session_state.last_seen = now
+
+    # Pick up role changes, and sign out users who were disabled meanwhile.
+    fresh = auth.refresh_session_user(user["id"])
+    if fresh is None:
+        logout("Your account is no longer active.")
+        st.rerun()
+    user = st.session_state.user = fresh
+
+    allowed = [page for slug, page in PAGES.items() if user["role"] == "admin" or slug not in ADMIN_PAGES]
+    current = st.navigation(allowed, position="hidden")
+
+    if user["must_change"]:
+        first_password_page()
+        return
+
+    report = cached_missing_report() if user["role"] == "admin" else None
+    topbar(user, current, len(report["missing"]) if report else 0)
+
+    if "flash" in st.session_state:
+        st.toast(st.session_state.pop("flash"), icon=":material/check_circle:")
+
+    current.run()
+
+main()

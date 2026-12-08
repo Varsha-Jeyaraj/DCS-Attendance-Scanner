@@ -1,0 +1,10 @@
+.git
+.history
+venv
+__pycache__
+*.pyc
+data
+*.db
+.env
+service_account.json
+.streamlit/secrets.toml

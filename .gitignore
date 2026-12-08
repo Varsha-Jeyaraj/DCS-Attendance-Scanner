@@ -4,3 +4,9 @@ venv/
 __pycache__/
 .history/
 *.pyc
+.streamlit/secrets.toml
+data/
+*.db
+*.db-wal
+*.db-shm
+*.xlsx
