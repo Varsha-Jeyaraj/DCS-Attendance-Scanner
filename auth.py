@@ -121,7 +121,23 @@ def ensure_bootstrap_admin():
     """
     email = normalize_email(get_secret("ADMIN_EMAIL", ""))
     password = str(get_secret("ADMIN_PASSWORD", "") or "")
+    reset = str(get_secret("ADMIN_RESET", "") or "").strip().lower() in ("1", "true", "yes")
     with session_scope() as s:
+        if reset and email and password:
+            # Recovery switch for hosts without a shell (e.g. Streamlit Community Cloud).
+            user = s.scalar(select(User).where(User.email == email))
+            if user is None:
+                user = User(email=email, full_name="Administrator", created_by="system")
+                s.add(user)
+            user.password_hash = hash_password(password)
+            user.role = "admin"
+            user.is_active = True
+            user.must_change_password = True
+            user.failed_logins = 0
+            user.locked_until = None
+            audit.record(s, "system", "admin_reset", email, "ADMIN_RESET")
+            log.warning("ADMIN_RESET: password for %s set from ADMIN_PASSWORD. Remove ADMIN_RESET now.", email)
+            return
         if _active_admin_count(s):
             return
         if not email or not password:

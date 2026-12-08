@@ -75,7 +75,7 @@ class AuditEvent(Base):
 
 
 class Submission(Base):
-    """One saved attendance sheet. Also a backup of what was written to Google Sheets."""
+    """A summary of one saved session. Each student's status is kept only in Google Sheets."""
 
     __tablename__ = "attendance_submissions"
 
@@ -93,19 +93,6 @@ class Submission(Base):
     saved_by: Mapped[str] = mapped_column(String(254))
     saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
-    marks: Mapped[list["Mark"]] = relationship(back_populates="submission", cascade="all, delete-orphan")
-
-
-class Mark(Base):
-    __tablename__ = "attendance_marks"
-    __table_args__ = (UniqueConstraint("submission_id", "reg_no"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    submission_id: Mapped[int] = mapped_column(ForeignKey("attendance_submissions.id", ondelete="CASCADE"), index=True)
-    reg_no: Mapped[str] = mapped_column(String(32), index=True)
-    status: Mapped[str] = mapped_column(String(4))  # "P" or "Ab"
-
-    submission: Mapped[Submission] = relationship(back_populates="marks")
 
 
 class Setting(Base):
@@ -246,7 +233,9 @@ def get_engine() -> Engine:
             cur.execute("PRAGMA journal_mode=WAL")
             cur.close()
     else:
-        engine = create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=5)
+        # Fail in seconds rather than hang when the network blocks the database port.
+        engine = create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=5,
+                               connect_args={"connect_timeout": 30})
     Base.metadata.create_all(engine)
     _add_missing_columns(engine)
     return engine

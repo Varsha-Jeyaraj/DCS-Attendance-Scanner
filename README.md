@@ -1,15 +1,15 @@
 # DCS Attendance Scanner
 
-A web app for the Department of Computer Science. Staff photograph a signed paper attendance sheet, Google Gemini reads it, staff check the result, and the app writes it to the level's attendance Google Sheet for that semester.
+A web app for the Department of Computer Science. Staff photograph or scan (PDF) a signed paper attendance sheet, Google Gemini reads it, staff check the result, and the app writes it to the level's attendance Google Sheet for that semester.
 
-User accounts, an activity log and a copy of every saved attendance sheet are kept in a database (PostgreSQL in production).
+User accounts, an activity log and a one-line summary of each saved session are kept in a database (PostgreSQL in production).
 
 ## How it works
 
 1. Sign in with your email and password.
-2. The academic year and semester are already filled in (an admin sets the current term). Choose the course: the app shows its title, level and lecturers. Enter the session type (Theory or Practical), date, start time, number of hours and who took the class, then upload a photo of the signed sheet.
+2. The academic year and semester are already filled in (an admin sets the current term). Choose the course: the app shows its title, level and lecturers. Enter the session type (Theory or Practical), date, start time, number of hours and who took the class, then upload a photo (JPG, PNG, WebP) or a PDF scan of the signed sheet. Every page of a PDF is read; keep PDFs under 18 MB.
 3. Gemini (`gemini-2.5-flash`) reads each row and returns each registration number (for example `2024/CSC/001`) as `P` (present) or `Ab` (absent).
-4. Check the result next to the photo and correct any status.
+4. Check the result next to the photo (or open the PDF) and correct any status.
 5. Click **Save to Google Sheet**. The app:
    - opens the attendance sheet of the course's level for that academic year and semester (see [Attendance sheets](#attendance-sheets)),
    - opens the course's tab, or creates it,
@@ -17,7 +17,7 @@ User accounts, an activity log and a copy of every saved attendance sheet are ke
    - writes each student's status in the row with their registration number,
    - adds the course to the level's summary tab if it isn't there yet,
    - lists any registration numbers it could not find in the tab, so you can fix them,
-   - stores a copy in the database, which appears under **History**.
+   - records a summary (course, date, counts, who saved it) in the database, which appears under **History**. Each student's status is kept only in the Google Sheet.
 
 If the same course, date and time was saved before, the app warns you before you overwrite it.
 
@@ -27,8 +27,8 @@ If the same course, date and time was saved before, the app warns you before you
 |------|-----|------|
 | Scan | Everyone | Scan, review and save a sheet |
 | Missing | Admins | Timetabled sessions with no attendance saved yet. The nav shows the count |
-| Setup | Admins | Current academic year and semester; courses by level and stream; staff; which lecturers teach each course in each academic year |
-| History | Everyone | Saved sessions, filtered by course and date, with each student's status and CSV download. Users see their own; admins can see everyone's |
+| Setup | Admins | Current academic year and semester; courses by level and stream; staff; which lecturers teach each course in each academic year; general settings (department name, low-attendance threshold, stream names) |
+| History | Everyone | Saved sessions, filtered by course and date, with present/absent counts and CSV download. Users see their own; admins can see everyone's |
 | Users | Admins | Add users, reset passwords, change roles, disable and enable accounts |
 | Activity | Admins | Sign-ins, failed sign-ins, account changes and saved attendance, with CSV download |
 
@@ -43,6 +43,7 @@ Admins manage this on the **Setup** page.
 - **Courses:** grouped by level and stream (1S, 1G, 2S, ... 4M, 4X). Edit any cell, add a row, or delete rows, then click **Save courses**. Untick **Offered** to hide a course from the scan form without deleting it.
 - **Staff:** names, titles, designations and emails. Untick **Current** for someone who has left, so they're no longer offered for new assignments.
 - **Course lecturers:** pick the academic year and a course, then choose its lecturers. A course can have several. Assignments are kept per academic year, so past years stay correct. **Copy from another year** fills a new year with last year's assignments to edit from.
+- **General:** the department name (shown in the app and in new summary tabs), the low-attendance threshold (80% by default; students at or below it are highlighted in tabs the app creates) and the name of each stream. All of these are stored in the database; nothing needs a code change.
 
 On first start the database is loaded with the latest syllabus for each level and the academic staff (up to and including visiting lecturers), from the department website. The list and its sources are in [`seed_data.py`](seed_data.py). After that, the database is the source of truth: changes on the website are not picked up automatically.
 
@@ -138,7 +139,7 @@ Because the sheet changes during the semester, the app stores a copy of the time
 | `timetable.py` | Reads the timetable grid, matches classes to courses, finds missing attendance |
 | `db.py` | Database connection and tables (SQLAlchemy) |
 | `manage.py` | Command-line administration for whoever runs the server |
-| `vision_helper.py` | Sends the photo to Gemini and parses the result |
+| `vision_helper.py` | Sends the photo or PDF to Gemini and parses the result |
 | `sheets_helper.py` | Writes attendance to the Google Sheet |
 | `config.py` | Settings from `.streamlit/secrets.toml`, environment variables or `.env` |
 | `theme.py`, `.streamlit/config.toml` | Look and feel, based on the department website |
@@ -156,6 +157,7 @@ Set these in `.env` (see [`.env.example`](.env.example)) or in `.streamlit/secre
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | One of these two | Path to the service account JSON key (default `service_account.json`) |
 | `[gcp_service_account]` | | The same key as a section of `secrets.toml` |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | First start only | Create the first admin |
+| `ADMIN_RESET` | Recovery only | `true` resets `ADMIN_EMAIL`'s password to `ADMIN_PASSWORD` (and unlocks it) at the next start. Remove it after signing in |
 | `TIMEZONE` | No | Time zone for displayed times (default `Asia/Colombo`) |
 | `SESSION_TIMEOUT_MINUTES` | No | Inactivity sign-out (default `60`) |
 | `LOG_LEVEL` | No | `INFO` by default |
@@ -251,11 +253,11 @@ If a course tab exists but has no students yet, the app adds the basic headers a
 | Problem | What to check |
 |---------|---------------|
 | "The app could not connect to its database" | `DATABASE_URL` is correct and the database server is reachable |
-| First admin can't sign in | `ADMIN_EMAIL` and `ADMIN_PASSWORD` were set the **first** time the app started with this database. If not, run `python manage.py create-admin` |
+| First admin can't sign in | `ADMIN_EMAIL` and `ADMIN_PASSWORD` were set the **first** time the app started with this database. If not, run `python manage.py create-admin`, or on Streamlit Cloud add `ADMIN_RESET = true` to Secrets, reboot, sign in, then remove it |
 | "Too many failed attempts" | Wait 15 minutes, or an admin clicks **Reset password** |
 | "There is no tab named ..." | The course tab exists in the sheet and is spelled like the course code |
 | Some students listed as not found | Their registration numbers are in column B of the course tab, written exactly as on the paper sheet |
 | "Google credentials not found" | `service_account.json` exists (or `GOOGLE_SERVICE_ACCOUNT_FILE` points to it), or `[gcp_service_account]` is in secrets |
 | Errors with no detail in the browser | The server log (`docker compose logs app`) has the full error |
 
-Always check the extracted records against the photo before saving. Handwriting and photo quality affect how accurately Gemini reads the sheet.
+Always check the extracted records against the sheet before saving. Handwriting and photo quality affect how accurately Gemini reads the sheet.

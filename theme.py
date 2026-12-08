@@ -2,6 +2,8 @@
 
 Colours and font are in .streamlit/config.toml; this file adds the layout styling.
 """
+import html
+
 import streamlit as st
 
 NAVY = "#08387f"
@@ -55,6 +57,25 @@ h1, h2, h3 {{ color: {NAVY} !important; letter-spacing: -0.01em; }}
 }}
 .st-key-topbar [data-testid="stPopover"] button:hover {{ border-color: #fff; color: #fff; }}
 
+/* Tabs (e.g. on Setup): a visible segmented bar, the open tab filled navy */
+[data-testid="stTabs"] [role="tablist"] {{
+    gap: 0.25rem; padding: 0.3rem;
+    background: #f4f6fa; border: 1px solid #d5dbe5; border-radius: 8px;
+}}
+[data-testid="stTabs"] [role="tablist"]::after,
+[data-testid="stTabs"] .react-aria-SelectionIndicator {{ display: none !important; }}
+[data-testid="stTabs"] [data-testid="stTab"] {{
+    height: auto; padding: 0.45rem 0.95rem;
+    border-radius: 6px; color: #4b5563; font-weight: 500;
+    transition: background 0.15s, color 0.15s;
+}}
+[data-testid="stTabs"] [data-testid="stTab"] p {{ color: inherit; font-weight: inherit; }}
+[data-testid="stTabs"] [data-testid="stTab"][data-hovered] {{ background: #e6ebf4; color: {NAVY}; }}
+[data-testid="stTabs"] [data-testid="stTab"][data-selected] {{
+    background: {NAVY}; color: #fff; font-weight: 600;
+    box-shadow: 0 1px 3px rgba(8, 56, 127, 0.25);
+}}
+
 /* Narrow column for simple forms: any container whose key starts with "narrow" */
 [class*="st-key-narrow"] {{ max-width: 640px; }}
 
@@ -89,12 +110,12 @@ def apply_theme():
     st.markdown(_BASE_CSS, unsafe_allow_html=True)
 
 
-def card_page(title: str, subtitle: str):
+def card_page(title: str, subtitle: str, department: str = "Computer Science"):
     """Grey page with a centred white card. Returns the card container."""
     st.markdown(_CARD_CSS, unsafe_allow_html=True)
     card = st.container(key="card")
     card.markdown(
-        f'<div class="card-eyebrow">Department of Computer Science</div>'
+        f'<div class="card-eyebrow">Department of {html.escape(department)}</div>'
         f'<div class="card-title">{title}</div>'
         f'<div class="card-sub">{subtitle}</div>',
         unsafe_allow_html=True,
@@ -108,7 +129,8 @@ def page_title(title: str, subtitle: str = ""):
         st.markdown(f'<div class="page-sub">{subtitle}</div>', unsafe_allow_html=True)
 
 
-BRAND_HTML = (
-    '<span class="brand-title">Attendance Scanner</span>'
-    '<span class="brand-sub">Department of Computer Science</span>'
-)
+def brand_html(department: str = "Computer Science") -> str:
+    return (
+        '<span class="brand-title">Attendance Scanner</span>'
+        f'<span class="brand-sub">Department of {html.escape(department)}</span>'
+    )

@@ -7,7 +7,7 @@ from typing import Optional
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from db import AuditEvent, Mark, Submission, session_scope
+from db import AuditEvent, Submission, session_scope
 
 # Action names shown on the Activity page.
 ACTION_LABELS = {
@@ -83,7 +83,7 @@ def save_submission(
     saved_by: str,
     hours: int = 1,
 ) -> int:
-    """Store a copy of the attendance that was written to Google Sheets. Returns the submission id."""
+    """Record a summary of a session written to Google Sheets (counts, not each student). Returns its id."""
     present = sum(1 for v in records.values() if v == "P")
     with session_scope() as s:
         sub = Submission(
@@ -98,7 +98,6 @@ def save_submission(
             absent_count=len(records) - present,
             unmatched=", ".join(unmatched),
             saved_by=saved_by,
-            marks=[Mark(reg_no=reg, status=status) for reg, status in records.items()],
         )
         s.add(sub)
         s.flush()
@@ -146,12 +145,6 @@ def list_submissions(
             }
             for sub in s.scalars(q)
         ]
-
-
-def submission_marks(submission_id: int) -> list[dict]:
-    with session_scope() as s:
-        q = select(Mark).where(Mark.submission_id == submission_id).order_by(Mark.reg_no)
-        return [{"reg_no": m.reg_no, "status": m.status} for m in s.scalars(q)]
 
 
 def course_codes() -> list[str]:

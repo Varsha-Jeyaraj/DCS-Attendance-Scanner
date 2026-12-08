@@ -53,7 +53,7 @@ _ROMAN = {"1": "I", "2": "II"}
 DATE_FORMAT = 'd"/"m"/"yyyy'
 DAY_FORMAT = "ddd"
 TIME_FORMAT = "h:mm AM/PM"
-LOW_ATTENDANCE = 0.8  # highlighted at or below this
+LOW_ATTENDANCE = 0.8  # default; the app passes the threshold set in Setup
 
 
 class SheetError(Exception):
@@ -212,10 +212,10 @@ def _number_format(pattern: str, kind: str = "NUMBER") -> dict:
     return {"numberFormat": {"type": kind, "pattern": pattern}}
 
 
-def _low_attendance_rule(ws, r1: int, col: int, inclusive: bool) -> dict:
-    """Highlight percentages below (or at) LOW_ATTENDANCE in one column from row r1 down."""
+def _low_attendance_rule(ws, r1: int, col: int, inclusive: bool, threshold: float = LOW_ATTENDANCE) -> dict:
+    """Highlight percentages below (or at) threshold (0-1) in one column from row r1 down."""
     cell = f"{_col_letter(col)}{r1}"
-    formula = f"=AND(ISNUMBER({cell}),{cell}{'<=' if inclusive else '<'}{LOW_ATTENDANCE})"
+    formula = f"=AND(ISNUMBER({cell}),{cell}{'<=' if inclusive else '<'}{threshold:g})"
     return {"addConditionalFormatRule": {"index": 0, "rule": {
         "ranges": [_grid(ws, r1, col, None, col)],
         "booleanRule": {
@@ -248,7 +248,7 @@ def _student_rows(regs: list[str], first_row: int = FIRST_STUDENT_ROW) -> list[l
 
 
 def _create_course_tab(spreadsheet, course_code: str, course_title: str, academic_year: str, semester: str,
-                       regs: list[str]):
+                       regs: list[str], threshold: float = LOW_ATTENDANCE):
     """A new course tab in the department's layout, with the students from the scan."""
     log.info("%s: creating the course tab with %d students", course_code, len(regs))
     ws = spreadsheet.add_worksheet(title=course_code, rows=max(FIRST_STUDENT_ROW + len(regs) + 30, 100), cols=60)
@@ -288,14 +288,15 @@ def _create_course_tab(spreadsheet, course_code: str, course_title: str, academi
         {"updateSheetProperties": {"properties": {"sheetId": ws.id, "gridProperties": {
             "frozenRowCount": FIRST_STUDENT_ROW - 1, "frozenColumnCount": FIRST_SESSION_COL - 1}},
             "fields": "gridProperties.frozenRowCount,gridProperties.frozenColumnCount"}},
-        _low_attendance_rule(ws, FIRST_STUDENT_ROW, 4, inclusive=True),
+        _low_attendance_rule(ws, FIRST_STUDENT_ROW, 4, inclusive=True, threshold=threshold),
     ]
     spreadsheet.batch_update({"requests": requests})
     return ws
 
 
 def _ensure_summary_column(spreadsheet, titles: list[str], group: str, course_tab: str,
-                           academic_year: str, semester: str, regs: list[str]):
+                           academic_year: str, semester: str, regs: list[str],
+                           department: str = "Computer Science", threshold: float = LOW_ATTENDANCE):
     """Add the course to the level's summary tab ("2S _Summary"), creating the tab if needed."""
     title = find_summary_tab(titles, group)
     if title:
@@ -305,7 +306,7 @@ def _ensure_summary_column(spreadsheet, titles: list[str], group: str, course_ta
         title = f"{group} _Summary"
         ws = spreadsheet.add_worksheet(title=title, rows=max(SUMMARY_HEADER_ROW + len(regs) + 30, 100), cols=26)
         ws.batch_update([
-            {"range": "A1:A4", "values": [["Department :  Computer Science"], [f"Academic Year : {academic_year}"],
+            {"range": "A1:A4", "values": [[f"Department :  {department}"], [f"Academic Year : {academic_year}"],
                                           [f"Level: {group}"], [f"Semester: {_semester_label(semester)}"]]},
             {"range": f"A{SUMMARY_HEADER_ROW}:D{SUMMARY_HEADER_ROW}",
              "values": [["No.", "Reg.No", "Index No", "Name of the Student"]]},
@@ -342,7 +343,7 @@ def _ensure_summary_column(spreadsheet, titles: list[str], group: str, course_ta
                 {"textFormat": {"bold": True}, "horizontalAlignment": "CENTER"}),
         _repeat(ws, SUMMARY_HEADER_ROW + 1, col, None, col,
                 {**_number_format("0%", "PERCENT"), "horizontalAlignment": "CENTER"}),
-        _low_attendance_rule(ws, SUMMARY_HEADER_ROW + 1, col, inclusive=False),
+        _low_attendance_rule(ws, SUMMARY_HEADER_ROW + 1, col, inclusive=False, threshold=threshold),
     ]})
     log.info("%s: added %s to the summary", title, course_tab)
 
@@ -368,12 +369,15 @@ def update_attendance(
     start_time: time,
     hours: int,
     attendance_records: dict,
+    department: str = "Computer Science",
+    low_attendance: float = LOW_ATTENDANCE,
 ) -> dict:
     """Write one session's attendance into the course tab of the level's attendance sheet.
 
     Finds the columns for the session's hours (date in row 4, time in row 6) or adds them
     in date order, then writes each student's status in the row with their registration number.
     Creates the course tab, and the level's summary tab, if they don't exist.
+    department is written in new summary tabs; low_attendance (0-1) is the highlight threshold in new tabs.
     Returns {"matched", "unmatched", "tab", "created"}; raises SheetError if nothing could be written.
     """
     spreadsheet = open_attendance_sheet(sheet_id, f"Level {group[:1]}")
@@ -382,7 +386,7 @@ def update_attendance(
     created = tab is None
     if created:
         ws = _create_course_tab(spreadsheet, course_code, course_title, academic_year, semester,
-                                sorted(attendance_records))
+                                sorted(attendance_records), threshold=low_attendance)
         tab = ws.title
     else:
         ws = spreadsheet.worksheet(tab)
@@ -468,7 +472,8 @@ def update_attendance(
     # 4. The level's summary tab. Attendance is already saved, so a problem here is only logged.
     try:
         regs = [r for r in reg_col[FIRST_STUDENT_ROW - 1:] if r]
-        _ensure_summary_column(spreadsheet, titles, group, tab, academic_year, semester, regs)
+        _ensure_summary_column(spreadsheet, titles, group, tab, academic_year, semester, regs,
+                               department=department, threshold=low_attendance)
     except Exception:
         log.exception("%s: could not update the %s summary tab", tab, group)
 

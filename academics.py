@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import date, time
 from typing import Optional
@@ -73,6 +74,45 @@ def _set_setting(s, key: str, value: str, actor: str):
 
 
 LEVELS = (1, 2, 3, 4)
+
+# ---------------------------------------------------------------- General settings
+
+DEFAULT_DEPARTMENT = "Computer Science"
+DEFAULT_LOW_ATTENDANCE = 80  # percent; at or below this a student is highlighted in the sheets
+
+
+def get_general_settings() -> dict:
+    """Department name, low-attendance threshold (percent) and stream names, as set by an admin."""
+    keys = ["department_name", "low_attendance_percent"] + [f"stream_name_{k}" for k in STREAMS]
+    with session_scope() as s:
+        values = {row.key: row.value for row in s.scalars(select(Setting).where(Setting.key.in_(keys)))}
+    try:
+        low = int(values.get("low_attendance_percent", DEFAULT_LOW_ATTENDANCE))
+    except ValueError:
+        low = DEFAULT_LOW_ATTENDANCE
+    return {
+        "department": values.get("department_name") or DEFAULT_DEPARTMENT,
+        "low_attendance": low,
+        "stream_names": {k: values.get(f"stream_name_{k}") or seed_data.STREAMS.get(k, k) for k in STREAMS},
+    }
+
+
+def save_general_settings(department: str, low_attendance: int, stream_names: dict, actor: str):
+    department = " ".join((department or "").split())
+    if not department:
+        raise SetupError("Enter the department name.")
+    if not 1 <= int(low_attendance) <= 100:
+        raise SetupError("The low-attendance threshold must be between 1 and 100 percent.")
+    names = {k: " ".join(str(stream_names.get(k, "")).split()) for k in STREAMS}
+    if missing := [k for k, v in names.items() if not v]:
+        raise SetupError(f"Enter a name for stream {', '.join(missing)}.")
+    with session_scope() as s:
+        _set_setting(s, "department_name", department, actor)
+        _set_setting(s, "low_attendance_percent", str(int(low_attendance)), actor)
+        for k, v in names.items():
+            _set_setting(s, f"stream_name_{k}", v, actor)
+        audit.record(s, actor, "settings_changed", "general",
+                     f"{department}; low attendance {int(low_attendance)}%")
 _SHEET_ID_RE = re.compile(r"/d/([a-zA-Z0-9_-]+)")
 
 
@@ -196,9 +236,16 @@ def list_courses(active_only: bool = False) -> list[dict]:
     return sorted(courses, key=lambda c: (c["level"], order.get(c["stream"], 9), c["code"]))
 
 
+def _text(value) -> str:
+    """A table cell as text; empty cells (None or NaN) become ""."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    return str(value).strip()
+
+
 def _clean_course(row: dict) -> dict:
-    code = str(row.get("code") or "").strip().upper()
-    title = str(row.get("title") or "").strip()
+    code = _text(row.get("code")).upper()
+    title = _text(row.get("title"))
     if not code or not title:
         raise SetupError("Every course needs a code and a title.")
     try:
@@ -206,13 +253,13 @@ def _clean_course(row: dict) -> dict:
         credits = int(row.get("credits") or 0)
     except (TypeError, ValueError):
         raise SetupError(f"{code}: level and credits must be numbers.")
-    stream = str(row.get("stream") or "").strip().upper()
+    stream = _text(row.get("stream")).upper()
     if level not in (1, 2, 3, 4):
         raise SetupError(f"{code}: level must be 1 to 4.")
     if stream not in STREAMS:
         raise SetupError(f"{code}: stream must be one of {', '.join(STREAMS)}.")
     return {"code": code, "title": title, "level": level, "stream": stream,
-            "credits": credits, "is_active": bool(row.get("is_active", True))}
+            "credits": credits, "is_active": row.get("is_active") is not False}
 
 
 def save_courses(rows: list[dict], deleted_ids: list[int], actor: str) -> str:
@@ -271,23 +318,23 @@ def list_staff(active_only: bool = False) -> list[dict]:
 
 
 def _clean_staff(row: dict) -> dict:
-    name = str(row.get("name") or "").strip()
+    name = _text(row.get("name"))
     if not name:
         raise SetupError("Every staff member needs a name.")
-    category = str(row.get("category") or "Other").strip()
+    category = _text(row.get("category")) or "Other"
     if category not in seed_data.STAFF_CATEGORIES:
         category = "Other"
-    code = str(row.get("short_code") or "").strip()
+    code = _text(row.get("short_code"))
     if code and not re.fullmatch(r"[A-Za-z]{1,8}", code):
         raise SetupError(f"{name}: timetable initials must be letters only, e.g. AR or SSh.")
     return {
-        "title": str(row.get("title") or "").strip(),
+        "title": _text(row.get("title")),
         "name": name,
         "short_code": code,
-        "designation": str(row.get("designation") or "").strip(),
+        "designation": _text(row.get("designation")),
         "category": category,
-        "email": str(row.get("email") or "").strip(),
-        "is_active": bool(row.get("is_active", True)),
+        "email": _text(row.get("email")),
+        "is_active": row.get("is_active") is not False,
     }
 
 

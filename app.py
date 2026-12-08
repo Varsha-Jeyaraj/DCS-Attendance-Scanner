@@ -7,7 +7,6 @@ import time
 from datetime import date, timedelta
 
 import pandas as pd
-from PIL import Image, UnidentifiedImageError
 
 import academics
 import audit
@@ -16,8 +15,8 @@ import timetable
 from config import configure_logging, get_secret, to_local
 from db import describe_database, get_engine
 from sheets_helper import SheetError, service_account_email, update_attendance
-from theme import BRAND_HTML, apply_theme, card_page, page_title
-from vision_helper import analyze_attendance_sheet
+from theme import apply_theme, brand_html, card_page, page_title
+from vision_helper import UnreadableFile, analyze_attendance_sheet, is_pdf
 
 log = logging.getLogger("app")
 
@@ -77,7 +76,7 @@ def current_user() -> dict:
 # ---------------------------------------------------------------- Sign-in
 
 def login_page():
-    card = card_page("Attendance Scanner", "Sign in with your registered email address.")
+    card = card_page("Attendance Scanner", "Sign in with your registered email address.", department_name())
     with card:
         if "login_notice" in st.session_state:
             st.info(st.session_state.pop("login_notice"))
@@ -128,7 +127,8 @@ def password_form(key: str, ask_current: bool) -> bool:
 
 
 def first_password_page():
-    card = card_page("Choose a password", "You signed in with a one-time password. Set your own to continue.")
+    card = card_page("Choose a password", "You signed in with a one-time password. Set your own to continue.",
+                     department_name())
     with card:
         if password_form("first_password", ask_current=False):
             flash("Password saved. Welcome!")
@@ -149,7 +149,7 @@ def topbar(user, current, missing_count: int = 0):
     # Two rows: brand and account menu, then the page links (six links don't fit beside the brand).
     with st.container(key="topbar"):
         brand, account = st.columns([3, 1], vertical_alignment="center")
-        brand.markdown(BRAND_HTML, unsafe_allow_html=True)
+        brand.markdown(brand_html(department_name()), unsafe_allow_html=True)
 
         with st.container(horizontal=True, gap="medium", key="topnav"):
             for slug, label in links:
@@ -169,7 +169,14 @@ def topbar(user, current, missing_count: int = 0):
 
 # ---------------------------------------------------------------- Scan
 
-STREAM_NAMES = {"S": "Direct intake", "G": "Physical Science", "M": "Physical Science", "X": "Level 4X"}
+def department_name() -> str:
+    try:
+        return academics.get_general_settings()["department"]
+    except Exception:
+        # The sign-in page must still show if the database is unreachable.
+        return academics.DEFAULT_DEPARTMENT
+
+
 
 
 def course_label(c: dict) -> str:
@@ -182,7 +189,8 @@ def course_card(course: dict, academic_year: str):
         st.markdown(f"**{course['title']}**")
         st.caption(
             f"{course['code']} · Level {course['level']}{course['stream']} · "
-            f"{STREAM_NAMES.get(course['stream'], course['stream'])} · {course['credits']} credits"
+            f"{academics.get_general_settings()['stream_names'].get(course['stream'], course['stream'])} · "
+            f"{course['credits']} credits"
         )
         if lecturers:
             st.markdown(f":material/person: {', '.join(lecturers)}")
@@ -193,7 +201,7 @@ def course_card(course: dict, academic_year: str):
 
 def scan_form():
     user = current_user()
-    page_title("Scan attendance", "Upload a photo of a signed attendance sheet. You can check the result before it is saved.")
+    page_title("Scan attendance", "Upload a photo or PDF scan of a signed attendance sheet. You can check the result before it is saved.")
 
     term_year, term_sem = academics.get_term()
     courses = academics.list_courses(active_only=True)
@@ -252,7 +260,8 @@ def scan_form():
             lecturer_code = st.text_input("Taken by", placeholder="Initials, e.g. AR, or Visiting",
                                           help="Written in row 3 of the course tab.").strip()
 
-        uploaded_file = st.file_uploader("Attendance sheet photo", type=["jpg", "jpeg", "png", "webp"])
+        uploaded_file = st.file_uploader("Attendance sheet (photo or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
+                                         help="A PDF can have several pages; every page is read.")
         submitted = st.button("Scan sheet", type="primary", icon=":material/document_scanner:")
 
         if not submitted:
@@ -267,14 +276,14 @@ def scan_form():
             st.error("This level has no attendance sheet for that academic year and semester, so nothing could be saved.")
             return
         if not uploaded_file:
-            st.error("Upload a photo of the attendance sheet.")
+            st.error("Upload a photo or PDF of the attendance sheet.")
             return
 
         with st.spinner("Reading the sheet..."):
             try:
-                records = analyze_attendance_sheet(Image.open(uploaded_file))
-            except UnidentifiedImageError:
-                st.error("That file is not an image we can read. Upload a JPG, PNG or WebP photo.")
+                records = analyze_attendance_sheet(uploaded_file.getvalue())
+            except UnreadableFile as e:
+                st.error(str(e))
                 return
             except Exception:
                 log.exception("Scan failed")
@@ -282,7 +291,7 @@ def scan_form():
                 return
 
         if not records:
-            st.warning("No attendance records were found in this photo. Try a clearer, well-lit photo.")
+            st.warning("No attendance records were found in this file. Try a clearer, well-lit photo or scan.")
             return
 
         st.session_state.attendance_records = records
@@ -338,7 +347,13 @@ def review_page():
 
     photo_col, table_col = st.columns([5, 6], gap="large")
     with photo_col:
-        st.image(st.session_state.scan_image, caption="Uploaded sheet")
+        scan = st.session_state.scan_image
+        if is_pdf(scan):
+            st.info("Uploaded sheet is a PDF. Open it to compare with the table.", icon=":material/picture_as_pdf:")
+            st.download_button("Open PDF", scan, file_name="attendance_sheet.pdf", mime="application/pdf",
+                               icon=":material/open_in_new:")
+        else:
+            st.image(scan, caption="Uploaded sheet")
     with table_col:
         summary = st.container()
         edited = st.data_editor(
@@ -357,7 +372,7 @@ def review_page():
             m1.metric("Students", len(edited))
             m2.metric("Present", present)
             m3.metric("Absent", len(edited) - present)
-        st.caption("Compare with the photo and click a status to correct it before saving.")
+        st.caption("Compare with the sheet and click a status to correct it before saving.")
 
         with st.container(horizontal=True, horizontal_alignment="right"):
             discard = st.button("Discard")
@@ -372,6 +387,7 @@ def review_page():
 
 def save_attendance(fd: dict, records: dict):
     user = current_user()
+    general = academics.get_general_settings()
     with st.spinner("Saving to Google Sheet..."):
         try:
             result = update_attendance(
@@ -381,6 +397,7 @@ def save_attendance(fd: dict, records: dict):
                 session_type=fd["session_type"], lecturer=fd["lecturer_code"],
                 session_date=fd["session_date"], start_time=fd["start_time"], hours=fd["hours"],
                 attendance_records=records,
+                department=general["department"], low_attendance=general["low_attendance"] / 100,
             )
         except SheetError as e:
             st.error(str(e))
@@ -474,9 +491,8 @@ def history_page():
             for r in rows
         ]
     )
-    event = st.dataframe(
+    st.dataframe(
         table, hide_index=True, width="stretch",
-        on_select="rerun", selection_mode="single-row", key="history_table",
         column_config={
             "Sem.": st.column_config.TextColumn(width="small"),
             "Type": st.column_config.TextColumn(width="small"),
@@ -489,20 +505,7 @@ def history_page():
         "Download CSV", table.to_csv(index=False).encode("utf-8"),
         file_name="attendance_history.csv", mime="text/csv", icon=":material/download:",
     )
-
-    selected = event.selection.rows
-    if not selected:
-        st.caption("Select a row to see each student's status.")
-        return
-    sub = rows[selected[0]]
-    st.markdown(f"**{sub['course_code']} · {sub['session_type']} · {sub['session_date']:%d/%m/%Y} {sub['session_time']}**")
-    if sub["unmatched"]:
-        st.caption(f"Not found in the sheet (not saved there): {sub['unmatched']}")
-    marks = pd.DataFrame(
-        [{"Reg. No.": m["reg_no"], "Status": "Present" if m["status"] == "P" else "Absent"}
-         for m in audit.submission_marks(sub["id"])]
-    )
-    st.dataframe(marks, hide_index=True, width="stretch")
+    st.caption("Each student's status is in the course's tab of the Google Sheet.")
 
 
 # ---------------------------------------------------------------- Missing attendance (admins)
@@ -623,8 +626,10 @@ def _editor_changes(original: pd.DataFrame, edited: pd.DataFrame) -> tuple[list[
     """Rows to save (new rows have id None) and ids of deleted rows, from a data editor."""
     rows = []
     for row in edited.to_dict("records"):
+        # Empty cells come back as NaN, which would otherwise be saved as the text "nan".
+        row = {k: (None if pd.api.types.is_scalar(v) and pd.isna(v) else v) for k, v in row.items()}
         rid = row.get("id")
-        row["id"] = int(rid) if pd.notna(rid) else None
+        row["id"] = int(rid) if rid is not None else None
         rows.append(row)
     kept = {r["id"] for r in rows if r["id"]}
     deleted = [int(i) for i in original["id"] if int(i) not in kept]
@@ -861,6 +866,8 @@ def staff_tab():
             "is_active": st.column_config.CheckboxColumn("Current", default=True, width="small"),
         },
     )
+    st.caption("Add a person with the + row at the bottom of the table; delete by selecting rows and pressing the bin icon. "
+               "Changes are kept only when you click Save.")
     if st.button("Save staff", type="primary", key="save_staff"):
         rows, deleted = _editor_changes(original, edited)
         _save_with_feedback(academics.save_staff, rows, deleted, "staff")
@@ -909,11 +916,16 @@ def lecturers_tab():
     with st.form(f"assign_{course['id']}_{year}", border=False):
         chosen = st.multiselect(f"Lecturers for {course['code']} in {year}", options, default=current_ids,
                                 format_func=lambda i: staff_by_id[i]["display_name"], placeholder="Choose staff")
+        st.caption("Add people from the list; remove someone with the × on their name, then save.")
         if st.form_submit_button("Save lecturers", type="primary"):
-            academics.set_course_lecturers(course["id"], year, chosen, user["email"])
-            refresh_missing()
-            flash(f"Lecturers saved for {course['code']} ({year}).")
-            st.rerun()
+            try:
+                academics.set_course_lecturers(course["id"], year, chosen, user["email"])
+            except academics.SetupError as e:
+                st.error(str(e))
+            else:
+                refresh_missing()
+                flash(f"Lecturers saved for {course['code']} ({year}).")
+                st.rerun()
 
     others = [y for y in academics.assignment_years() if y != year]
     if others:
@@ -933,8 +945,9 @@ def setup_page():
     if "setup_error" in st.session_state:
         st.error(st.session_state.pop("setup_error"))
     # The open tab is kept in the URL, e.g. /setup?tab=Courses
-    term, courses, staff, lecturers = st.tabs(["Academic term", "Courses", "Staff", "Course lecturers"],
-                                              key="tab", bind="query-params", on_change="rerun")
+    term, courses, staff, lecturers, general = st.tabs(
+        ["Academic term", "Courses", "Staff", "Course lecturers", "General"],
+        key="tab", bind="query-params", on_change="rerun")
     with term:
         term_tab()
     with courses:
@@ -943,6 +956,31 @@ def setup_page():
         staff_tab()
     with lecturers:
         lecturers_tab()
+    with general:
+        general_tab()
+
+
+def general_tab():
+    user = current_user()
+    current = academics.get_general_settings()
+    with st.form("general_form", border=False):
+        department = st.text_input("Department name", value=current["department"],
+                                   help='Shown as "Department of …" in the app, and in new summary tabs of the sheets.')
+        low = st.number_input("Low attendance threshold (%)", min_value=1, max_value=100, step=1,
+                              value=current["low_attendance"],
+                              help="Students at or below this percentage are highlighted in tabs the app creates "
+                                   "from now on. Tabs that already exist keep their rule.")
+        st.markdown("**Stream names**")
+        cols = st.columns(len(academics.STREAMS))
+        names = {k: col.text_input(f"Stream {k}", value=current["stream_names"][k])
+                 for k, col in zip(academics.STREAMS, cols)}
+        if st.form_submit_button("Save settings", type="primary"):
+            try:
+                academics.save_general_settings(department, low, names, user["email"])
+                flash("Settings saved.")
+                st.rerun()
+            except academics.SetupError as e:
+                st.error(str(e))
 
 
 # ---------------------------------------------------------------- Users
