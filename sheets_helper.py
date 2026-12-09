@@ -99,9 +99,33 @@ def get_spreadsheet():
     return get_google_client().open_by_key(sheet_id)
 
 
-def open_attendance_sheet(sheet_id: str, levels: str = ""):
+OFFICE_FILE_HELP = (
+    "is an Excel file stored in Google Drive, not a Google Sheet, so the app cannot open it. "
+    "Open it in Google Drive, choose File → Save as Google Sheets, and use the new sheet's link "
+    "(the new copy must also be shared with the app's service account)."
+)
+
+
+def is_office_file_error(e: Exception) -> bool:
+    return isinstance(e, gspread.exceptions.APIError) and "must not be an office file" in str(e).lower()
+
+
+def open_google_sheet(sheet_id: str, what: str = "This sheet"):
+    """Open a Google Sheet by ID; raise SheetError with a clear fix if it is an uploaded Excel file."""
     try:
         return get_google_client().open_by_key(sheet_id)
+    except gspread.exceptions.APIError as e:
+        if is_office_file_error(e):
+            raise SheetError(f"{what} {OFFICE_FILE_HELP}") from e
+        raise
+
+
+def open_attendance_sheet(sheet_id: str, levels: str = ""):
+    what = f"The attendance sheet{' for ' + levels if levels else ''}"
+    try:
+        return open_google_sheet(sheet_id, what)
+    except SheetError:
+        raise
     except (gspread.exceptions.SpreadsheetNotFound, gspread.exceptions.APIError) as e:
         log.warning("Cannot open attendance sheet %s: %s", sheet_id, e)
         raise SheetError(

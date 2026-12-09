@@ -7,9 +7,9 @@ User accounts, an activity log and a one-line summary of each saved session are 
 ## How it works
 
 1. Sign in with your email and password.
-2. The academic year and semester are already filled in (an admin sets the current term). Choose the course: the app shows its title, level and lecturers. Enter the session type (Theory or Practical), date, start time, number of hours and who took the class, then upload a photo (JPG, PNG, WebP) or a PDF scan of the signed sheet. Every page of a PDF is read; keep PDFs under 18 MB.
-3. Gemini (`gemini-2.5-flash`) reads each row and returns each registration number (for example `2024/CSC/001`) as `P` (present) or `Ab` (absent).
-4. Check the result next to the photo (or open the PDF) and correct any status.
+2. The academic year and semester are already filled in (an admin sets the current term). Choose the course: the app shows its title, level and lecturers. Enter the session type (Theory or Practical), date, start time, number of hours and who took the class, then upload photos (JPG, PNG, WebP) or PDF scans of the signed sheet. A large class's sheet can run to several pages: add one photo per page (up to 10 files), and they are read together as one sheet. Every page of a PDF is read; keep PDFs under 18 MB in total.
+3. Gemini (`gemini-3.5-flash` by default) reads each row and returns each registration number (for example `2024/CSC/001`) as `P` (present) or `Ab` (absent).
+4. Check the result next to the photos (or open the PDFs) and correct any status.
 5. Click **Save to Google Sheet**. The app:
    - opens the attendance sheet of the course's level for that academic year and semester (see [Attendance sheets](#attendance-sheets)),
    - opens the course's tab, or creates it,
@@ -139,7 +139,7 @@ Because the sheet changes during the semester, the app stores a copy of the time
 | `timetable.py` | Reads the timetable grid, matches classes to courses, finds missing attendance |
 | `db.py` | Database connection and tables (SQLAlchemy) |
 | `manage.py` | Command-line administration for whoever runs the server |
-| `vision_helper.py` | Sends the photo or PDF to Gemini and parses the result |
+| `vision_helper.py` | Sends the photos or PDFs to Gemini and parses the result |
 | `sheets_helper.py` | Writes attendance to the Google Sheet |
 | `config.py` | Settings from `.streamlit/secrets.toml`, environment variables or `.env` |
 | `theme.py`, `.streamlit/config.toml` | Look and feel, based on the department website |
@@ -153,6 +153,7 @@ Set these in `.env` (see [`.env.example`](.env.example)) or in `.streamlit/secre
 |---------|----------|-------------|
 | `DATABASE_URL` | In production | PostgreSQL URL, e.g. `postgresql://user:password@host:5432/attendance`. Without it the app uses `data/attendance.db` (SQLite), which is for development only |
 | `GEMINI_API_KEY` | Yes | [Google Gemini API key](https://aistudio.google.com/app/apikey) |
+| `GEMINI_MODEL` | No | Gemini model that reads the sheets (default `gemini-3.5-flash`). Change it if Google retires that model. |
 | `GOOGLE_SHEET_ID` | No | Only for `manage.py import-sheet-users` (accounts from older versions). Attendance sheets are set per level and semester on **Setup** |
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | One of these two | Path to the service account JSON key (default `service_account.json`) |
 | `[gcp_service_account]` | | The same key as a section of `secrets.toml` |

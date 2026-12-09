@@ -1,9 +1,13 @@
 """Academic setup: current academic year and semester, courses, staff, and who teaches what."""
 from __future__ import annotations
 
+import copy
+import functools
 import logging
 import math
 import re
+import threading
+import time as _time
 from datetime import date, time
 from typing import Optional
 
@@ -24,6 +28,46 @@ class SetupError(Exception):
     """A problem to show to the person using the app."""
 
 
+# ---------------------------------------------------------------- Read cache
+# Every widget change on a page reruns it, and the database may be far away, so the
+# setup data below (which rarely changes) is kept in memory for a short time.
+# Every function here that writes it clears the cache, so changes show at once.
+
+CACHE_SECONDS = 120
+_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def _cached(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        key = (fn.__name__, args, tuple(sorted(kwargs.items())))
+        now = _time.monotonic()
+        with _cache_lock:
+            hit = _cache.get(key)
+        if hit is None or now - hit[0] > CACHE_SECONDS:
+            hit = (now, fn(*args, **kwargs))
+            with _cache_lock:
+                _cache[key] = hit
+        return copy.deepcopy(hit[1])  # callers may change what they get back
+    return wrapper
+
+
+def _clears_cache(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            clear_cache()
+    return wrapper
+
+
+def clear_cache():
+    with _cache_lock:
+        _cache.clear()
+
+
 # ---------------------------------------------------------------- Academic year and semester
 
 def validate_academic_year(value: str) -> str:
@@ -42,6 +86,7 @@ def next_term(year: str, semester: str) -> tuple[str, str]:
     return f"{start}/{start + 1}", "1"
 
 
+@_cached
 def get_term() -> tuple[str, str]:
     """(academic year, semester) set by an admin; ("", "") if not set yet."""
     with session_scope() as s:
@@ -49,6 +94,7 @@ def get_term() -> tuple[str, str]:
     return values.get("academic_year", ""), values.get("semester", "")
 
 
+@_clears_cache
 def set_term(academic_year: str, semester: str, actor: str):
     academic_year = validate_academic_year(academic_year)
     if semester not in SEMESTERS:
@@ -59,6 +105,7 @@ def set_term(academic_year: str, semester: str, actor: str):
         audit.record(s, actor, "term_changed", f"{academic_year} semester {semester}")
 
 
+@_cached
 def _get_setting(key: str, default: str = "") -> str:
     with session_scope() as s:
         row = s.get(Setting, key)
@@ -81,6 +128,7 @@ DEFAULT_DEPARTMENT = "Computer Science"
 DEFAULT_LOW_ATTENDANCE = 80  # percent; at or below this a student is highlighted in the sheets
 
 
+@_cached
 def get_general_settings() -> dict:
     """Department name, low-attendance threshold (percent) and stream names, as set by an admin."""
     keys = ["department_name", "low_attendance_percent"] + [f"stream_name_{k}" for k in STREAMS]
@@ -97,6 +145,7 @@ def get_general_settings() -> dict:
     }
 
 
+@_clears_cache
 def save_general_settings(department: str, low_attendance: int, stream_names: dict, actor: str):
     department = " ".join((department or "").split())
     if not department:
@@ -123,6 +172,7 @@ def clean_sheet_id(ref: str) -> str:
     return m.group(1) if m else ref
 
 
+@_cached
 def get_term_details(academic_year: str, semester: str) -> dict:
     """Dates, timetable sheet and each level's attendance sheet of a term; empty values if not set.
 
@@ -138,6 +188,7 @@ def get_term_details(academic_year: str, semester: str) -> dict:
                 "attendance_sheets": {level: getattr(t, f"attendance_sheet_{level}") or "" for level in LEVELS}}
 
 
+@_clears_cache
 def save_term_details(academic_year: str, semester: str, start_date: Optional[date], end_date: Optional[date],
                       timetable_sheet: str, timetable_tabs: str, attendance_sheets: dict, actor: str):
     """attendance_sheets: {level (1-4): Google Sheet ID or link}; empty for a level with no sheet yet."""
@@ -178,6 +229,7 @@ def get_reminder_time() -> time:
         return time(17, 0)
 
 
+@_clears_cache
 def set_reminder_time(value: time, actor: str):
     with session_scope() as s:
         _set_setting(s, "reminder_time", value.strftime("%H:%M"), actor)
@@ -186,6 +238,7 @@ def set_reminder_time(value: time, actor: str):
 
 # ---------------------------------------------------------------- First start
 
+@_clears_cache
 def seed_if_empty():
     """Load the courses and staff from the department website into an empty database."""
     with session_scope() as s:
@@ -214,6 +267,7 @@ def group_label(level: int, stream: str) -> str:
     return f"{level}{stream}"
 
 
+@_cached
 def course_groups() -> list[str]:
     """Level groups that have courses, e.g. ["1G", "1S", "2G", ...], ordered by level then stream."""
     with session_scope() as s:
@@ -222,6 +276,7 @@ def course_groups() -> list[str]:
     return [group_label(l, st) for l, st in sorted(pairs, key=lambda p: (p[0], order.get(p[1], 9)))]
 
 
+@_cached
 def list_courses(active_only: bool = False) -> list[dict]:
     with session_scope() as s:
         q = select(Course).order_by(Course.level, Course.stream, Course.code)
@@ -262,6 +317,7 @@ def _clean_course(row: dict) -> dict:
             "credits": credits, "is_active": row.get("is_active") is not False}
 
 
+@_clears_cache
 def save_courses(rows: list[dict], deleted_ids: list[int], actor: str) -> str:
     """Apply edits from the courses table. rows without an id are new. Returns a summary."""
     cleaned = [(row.get("id"), _clean_course(row)) for row in rows]
@@ -302,6 +358,7 @@ def save_courses(rows: list[dict], deleted_ids: list[int], actor: str) -> str:
 
 # ---------------------------------------------------------------- Staff
 
+@_cached
 def list_staff(active_only: bool = False) -> list[dict]:
     order = {c: i for i, c in enumerate(seed_data.STAFF_CATEGORIES)}
     with session_scope() as s:
@@ -338,6 +395,7 @@ def _clean_staff(row: dict) -> dict:
     }
 
 
+@_clears_cache
 def save_staff(rows: list[dict], deleted_ids: list[int], actor: str) -> str:
     codes = [_clean_staff(r)["short_code"].upper() for r in rows]
     dupes = sorted({c for c in codes if c and codes.count(c) > 1})
@@ -373,6 +431,7 @@ def save_staff(rows: list[dict], deleted_ids: list[int], actor: str) -> str:
 
 # ---------------------------------------------------------------- Lecturers per course
 
+@_cached
 def lecturers_by_course(academic_year: str) -> dict[int, list[dict]]:
     """{course id: [{"id", "name"}...]} for one academic year."""
     result: dict[int, list[dict]] = {}
@@ -387,6 +446,7 @@ def lecturers_by_course(academic_year: str) -> dict[int, list[dict]]:
     return result
 
 
+@_cached
 def courses_by_initials(academic_year: str) -> dict[str, set[str]]:
     """{timetable initials (upper case): course codes that person teaches in the year}."""
     result: dict[str, set[str]] = {}
@@ -414,6 +474,7 @@ def lecturer_options(course_id: int, academic_year: str) -> list[dict]:
     return lecturers_by_course(academic_year).get(course_id, [])
 
 
+@_clears_cache
 def set_course_lecturers(course_id: int, academic_year: str, staff_ids: list[int], actor: str):
     academic_year = validate_academic_year(academic_year)
     with session_scope() as s:
@@ -435,6 +496,7 @@ def set_course_lecturers(course_id: int, academic_year: str, staff_ids: list[int
         audit.record(s, actor, "lecturers_assigned", f"{course.code} ({academic_year})", ", ".join(names) or "none")
 
 
+@_clears_cache
 def copy_lecturers(from_year: str, to_year: str, actor: str) -> int:
     """Copy every course's lecturers from one academic year to another (skipping ones already there)."""
     from_year, to_year = validate_academic_year(from_year), validate_academic_year(to_year)
@@ -454,11 +516,13 @@ def copy_lecturers(from_year: str, to_year: str, actor: str) -> int:
     return copied
 
 
+@_cached
 def assignment_years() -> list[str]:
     with session_scope() as s:
         return sorted(s.scalars(select(CourseLecturer.academic_year).distinct()), reverse=True)
 
 
+@_cached
 def get_course(course_id: int) -> Optional[dict]:
     with session_scope() as s:
         c = s.get(Course, course_id)

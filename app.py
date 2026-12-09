@@ -60,7 +60,7 @@ def flash(message: str):
 
 
 def clear_scan():
-    for key in ("attendance_records", "form_data", "scan_image", "review_editor"):
+    for key in ("attendance_records", "form_data", "scan_files", "review_editor"):
         st.session_state.pop(key, None)
 
 
@@ -200,9 +200,15 @@ def course_card(course: dict, academic_year: str):
 
 
 def scan_form():
-    user = current_user()
     page_title("Scan attendance", "Upload a photo or PDF scan of a signed attendance sheet. You can check the result before it is saved.")
+    scan_inputs()
 
+
+@st.fragment
+def scan_inputs():
+    """The scan form. A fragment, so changing a field reruns only the form and not the whole page."""
+    st.session_state.last_seen = time.time()  # main() is skipped on fragment reruns; filling in the form counts as activity
+    user = current_user()
     term_year, term_sem = academics.get_term()
     courses = academics.list_courses(active_only=True)
 
@@ -260,8 +266,9 @@ def scan_form():
             lecturer_code = st.text_input("Taken by", placeholder="Initials, e.g. AR, or Visiting",
                                           help="Written in row 3 of the course tab.").strip()
 
-        uploaded_file = st.file_uploader("Attendance sheet (photo or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
-                                         help="A PDF can have several pages; every page is read.")
+        uploaded_files = st.file_uploader(
+            "Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True,
+            help="Add every page of the sheet, e.g. one photo per page for a large class. A PDF can have several pages; every page is read.")
         submitted = st.button("Scan sheet", type="primary", icon=":material/document_scanner:")
 
         if not submitted:
@@ -275,13 +282,15 @@ def scan_form():
         if not sheet_id:
             st.error("This level has no attendance sheet for that academic year and semester, so nothing could be saved.")
             return
-        if not uploaded_file:
+        if not uploaded_files:
             st.error("Upload a photo or PDF of the attendance sheet.")
             return
 
-        with st.spinner("Reading the sheet..."):
+        scan_files = [(f.name, f.getvalue()) for f in uploaded_files]
+        pages = len(scan_files)
+        with st.spinner("Reading the sheet..." if pages == 1 else f"Reading {pages} files..."):
             try:
-                records = analyze_attendance_sheet(uploaded_file.getvalue())
+                records = analyze_attendance_sheet(scan_files)
             except UnreadableFile as e:
                 st.error(str(e))
                 return
@@ -291,11 +300,11 @@ def scan_form():
                 return
 
         if not records:
-            st.warning("No attendance records were found in this file. Try a clearer, well-lit photo or scan.")
+            st.warning("No attendance records were found in the upload. Try clearer, well-lit photos or scans.")
             return
 
         st.session_state.attendance_records = records
-        st.session_state.scan_image = uploaded_file.getvalue()
+        st.session_state.scan_files = scan_files
         st.session_state.form_data = {
             "course_code": course["code"],
             "course_title": course["title"],
@@ -347,13 +356,15 @@ def review_page():
 
     photo_col, table_col = st.columns([5, 6], gap="large")
     with photo_col:
-        scan = st.session_state.scan_image
-        if is_pdf(scan):
-            st.info("Uploaded sheet is a PDF. Open it to compare with the table.", icon=":material/picture_as_pdf:")
-            st.download_button("Open PDF", scan, file_name="attendance_sheet.pdf", mime="application/pdf",
-                               icon=":material/open_in_new:")
-        else:
-            st.image(scan, caption="Uploaded sheet")
+        scan_files = st.session_state.get("scan_files", [])
+        for i, (name, scan) in enumerate(scan_files, start=1):
+            caption = name if len(scan_files) > 1 else "Uploaded sheet"
+            if is_pdf(scan):
+                st.info(f"{caption} is a PDF. Open it to compare with the table.", icon=":material/picture_as_pdf:")
+                st.download_button("Open PDF", scan, file_name=name or "attendance_sheet.pdf", mime="application/pdf",
+                                   icon=":material/open_in_new:", key=f"open_pdf_{i}")
+            else:
+                st.image(scan, caption=caption)
     with table_col:
         summary = st.container()
         edited = st.data_editor(

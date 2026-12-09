@@ -242,7 +242,7 @@ def parse_grid(values: list[list[str]], tab: str = "") -> tuple[list[Entry], lis
 
 def read_timetable(sheet_ref: str, tabs: str = "", force: bool = False) -> tuple[list[Entry], list[str]]:
     """Entries and warnings from the timetable spreadsheet. Cached for 10 minutes."""
-    from sheets_helper import get_google_client
+    from sheets_helper import open_google_sheet
 
     sid = sheet_id(sheet_ref)
     if not sid:
@@ -253,7 +253,7 @@ def read_timetable(sheet_ref: str, tabs: str = "", force: bool = False) -> tuple
         return cached[1]
 
     wanted = {t.strip().lower() for t in tabs.split(",") if t.strip()}
-    spreadsheet = get_google_client().open_by_key(sid)
+    spreadsheet = open_google_sheet(sid, "The timetable sheet")
     entries, warnings, seen = [], [], set()
     for ws in spreadsheet.worksheets():
         if wanted and ws.title.strip().lower() not in wanted:
@@ -470,8 +470,13 @@ def missing_report(force: bool = False) -> dict:
         if entries:
             record_version(year, semester, entries, now.date())
     except Exception as e:
-        log.exception("Could not read the timetable")
-        warnings = [f"Could not read the timetable sheet just now ({e}); using the last copy read."]
+        from sheets_helper import SheetError
+        if isinstance(e, SheetError):  # a setup problem with a clear fix: no traceback needed
+            log.warning("Could not read the timetable: %s", e)
+            warnings = [f"{e} Until then, the last copy read is used."]
+        else:
+            log.exception("Could not read the timetable")
+            warnings = [f"Could not read the timetable sheet just now ({e}); using the last copy read."]
     all_versions = versions(year, semester)
     if not all_versions:
         return report | {"status": "error", "message": warnings[0] if warnings else "The timetable has no classes."}
