@@ -62,7 +62,7 @@ def flash(message: str):
 def clear_scan():
     for key in ("attendance_records", "form_data", "scan_files", "review_editor"):
         st.session_state.pop(key, None)
-    for key in [k for k in st.session_state if k.startswith(("photos_", "camn_"))]:
+    for key in [k for k in st.session_state if k.startswith(("photos_", "camn_", "camopen_"))]:
         del st.session_state[key]  # camera photos taken for a sheet
 
 
@@ -72,13 +72,20 @@ def sheet_input(key: str, help: str) -> list[tuple[str, bytes]]:
     The camera takes one photo at a time; each is kept below it, so a sheet of several pages is
     photographed page by page. Must be called inside a fragment.
     """
-    photos_key, count_key = f"photos_{key}", f"camn_{key}"
+    photos_key, count_key, open_key = f"photos_{key}", f"camn_{key}", f"camopen_{key}"
     photos = st.session_state.setdefault(photos_key, [])
     taken = st.session_state.get(count_key, 0)
+    camera_open = st.session_state.get(open_key, False)
 
-    uploaded = st.file_uploader("Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
-                                accept_multiple_files=True, key=f"{key}_files", help=help)
-    if st.toggle("Take photos with the camera", key=f"{key}_camera"):
+    upload_col, camera_col = st.columns([4, 1], vertical_alignment="center")
+    uploaded = upload_col.file_uploader("Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
+                                        accept_multiple_files=True, key=f"{key}_files", help=help)
+    if camera_col.button("Close camera" if camera_open else "Capture", key=f"{key}_camera_btn", width="stretch",
+                         icon=":material/close:" if camera_open else ":material/photo_camera:",
+                         help=None if camera_open else "Take photos of the sheet with this device's camera."):
+        st.session_state[open_key] = not camera_open
+        st.rerun(scope="fragment")
+    if camera_open:
         # A new key after each photo empties the camera for the next page.
         shot = st.camera_input("Photo of the sheet", key=f"{key}_cam{taken}",
                                help="Take one photo per page, with the whole page in view and well lit. "
