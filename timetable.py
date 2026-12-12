@@ -257,7 +257,7 @@ def read_timetable(sheet_ref: str, tabs: str = "", force: bool = False) -> tuple
     if cached and not force and _time.time() - cached[0] < _CACHE_SECONDS:
         return cached[1]
 
-    wanted = {t.strip().lower() for t in tabs.split(",") if t.strip()}
+    wanted = {t.strip().lower() for t in tabs.split(",") if t.strip()} - {"all", "all tabs"}  # the box's hint, typed in
     spreadsheet = open_google_sheet(sid, "The timetable sheet")
     entries, warnings, seen = [], [], set()
     for ws in spreadsheet.worksheets():
@@ -349,8 +349,12 @@ def reminder_cutoff(now: datetime, reminder_at: time) -> datetime:
 
 
 def expected_sessions(all_versions, start: date, end: Optional[date], cutoff: datetime,
-                      courses: dict[str, dict], by_initials: dict[str, set[str]]) -> tuple[list[dict], dict]:
-    """Sessions held so far, and {entry: reason} for timetable entries that match no course."""
+                      courses: dict[str, dict], by_initials: dict[str, set[str]],
+                      include_unresolved: bool = False) -> tuple[list[dict], dict]:
+    """Sessions held so far, and {entry: reason} for timetable entries that match no course.
+
+    With include_unresolved, those entries are in the sessions too, with no candidates and the reason.
+    """
     sessions, unresolved = [], {}
     last = min(cutoff.date(), end) if end else cutoff.date()
     d = start
@@ -363,10 +367,12 @@ def expected_sessions(all_versions, start: date, end: Optional[date], cutoff: da
             candidates, reason = resolve(e, courses, by_initials)
             if not candidates:
                 unresolved[f"{DAYS[e.day]} {format_time(e.start_time)} · {e.label}"] = reason
-                continue
+                if not include_unresolved:
+                    continue
             sessions.append({"date": d, "time": format_time(e.start_time), "start": e.start_time,
                              "label": e.label, "groups": e.groups, "lecturer": e.lecturer,
-                             "kind": e.kind, "hours": e.hours, "candidates": candidates})
+                             "kind": e.kind, "hours": e.hours, "candidates": candidates,
+                             "codes": e.codes, "unmatched": reason})
         d += timedelta(days=1)
     return sessions, unresolved
 
@@ -484,7 +490,7 @@ def sessions_on(day: date) -> dict:
 
     year, semester = academics.get_term()
     result = {"status": "ok", "message": "", "academic_year": year, "semester": semester, "sessions": [],
-              "unresolved": {}, "warnings": [], "holiday": ""}
+              "warnings": [], "holiday": ""}
     if not year:
         return result | {"status": "no_term", "message": "The current academic year and semester are not set."}
     details = academics.get_term_details(year, semester)
@@ -493,18 +499,30 @@ def sessions_on(day: date) -> dict:
                          "message": f"No timetable sheet is set for {year} Semester {semester}."}
 
     all_versions, warnings, read_ok = _term_versions(year, semester, details)
+    if not all_versions:
+        # Say why, e.g. "There is no tab named ..." when the tabs to read are mistyped.
+        why = [w for w in warnings if "no tab named" in w or "could not" in w.lower()] or warnings
+        return result | {"status": "error", "message": " ".join(why[:3]) or "The timetable has no classes.",
+                         "fixable": read_ok}
     if read_ok:
         warnings = []  # notes about the whole sheet belong on the Setup and Missing pages
-    if not all_versions:
-        return result | {"status": "error", "message": warnings[0] if warnings else "The timetable has no classes."}
 
     courses = {c["code"]: c for c in academics.list_courses()}
     by_initials = academics.courses_by_initials(year)
     end_of_day = datetime.combine(day, time.max, tzinfo=local_timezone())
-    expected, unresolved = expected_sessions(all_versions, day, day, end_of_day, courses, by_initials)
+    expected, unresolved = expected_sessions(all_versions, day, day, end_of_day, courses, by_initials,
+                                             include_unresolved=True)
     exemptions = [e for e in list_exemptions(day) if e["session_date"] == day]
     submissions = audit.list_submissions(start=day, end=day, limit=10_000)
-    pending = {id(m) for m in find_missing(expected, submissions, exemptions)}
+    matched = [s for s in expected if s["candidates"]]
+    pending = {id(m) for m in find_missing(matched, submissions, exemptions)}
+    # An entry with no course is saved once attendance is saved at its time for a course of its groups.
+    saved_at = {(sub["course_code"].upper(), sub["session_time"]) for sub in submissions}
+    for s in expected:
+        if not s["candidates"]:
+            group_codes = {c for c, info in courses.items() if f"{info['level']}{info['stream']}" in s["groups"]}
+            if not any((c, s["time"]) in saved_at for c in group_codes | set(s["codes"])):
+                pending.add(id(s))
 
     holiday = next((e["reason"] for e in exemptions if e["course_code"] == "*"), "")
     not_held = {(e["course_code"], e["start_time"]): e["reason"] for e in exemptions}
@@ -513,11 +531,11 @@ def sessions_on(day: date) -> dict:
         reason = holiday or not_held.get((s["label"], s["time"]))
         s["status"] = "not_held" if reason else "pending" if id(s) in pending else "saved"
         s["reason"] = reason or ""
-        s["courses"] = " / ".join(s["candidates"])
+        s["courses"] = " / ".join(s["candidates"]) or " & ".join(s["groups"]) or "/".join(s["codes"])
         s["titles"] = " / ".join(dict.fromkeys(courses[c]["title"] for c in s["candidates"] if c in courses))
         s["lecturer_name"] = initials.get(s["lecturer"].upper(), s["lecturer"])
     expected.sort(key=lambda s: (s["start"], s["label"]))
-    return result | {"sessions": expected, "unresolved": unresolved, "warnings": warnings, "holiday": holiday}
+    return result | {"sessions": expected, "warnings": warnings, "holiday": holiday}
 
 
 # ---------------------------------------------------------------- Report for the current term

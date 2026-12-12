@@ -62,6 +62,41 @@ def flash(message: str):
 def clear_scan():
     for key in ("attendance_records", "form_data", "scan_files", "review_editor"):
         st.session_state.pop(key, None)
+    for key in [k for k in st.session_state if k.startswith(("photos_", "camn_"))]:
+        del st.session_state[key]  # camera photos taken for a sheet
+
+
+def sheet_input(key: str, help: str) -> list[tuple[str, bytes]]:
+    """Upload box plus camera for the pages of one attendance sheet. Returns [(file name, bytes)].
+
+    The camera takes one photo at a time; each is kept below it, so a sheet of several pages is
+    photographed page by page. Must be called inside a fragment.
+    """
+    photos_key, count_key = f"photos_{key}", f"camn_{key}"
+    photos = st.session_state.setdefault(photos_key, [])
+    taken = st.session_state.get(count_key, 0)
+
+    uploaded = st.file_uploader("Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
+                                accept_multiple_files=True, key=f"{key}_files", help=help)
+    if st.toggle("Take photos with the camera", key=f"{key}_camera"):
+        # A new key after each photo empties the camera for the next page.
+        shot = st.camera_input("Photo of the sheet", key=f"{key}_cam{taken}",
+                               help="Take one photo per page, with the whole page in view and well lit. "
+                                    "Each photo is kept below; then take the next page.")
+        if shot:
+            photos.append((f"Camera photo {taken + 1}.jpg", shot.getvalue()))
+            st.session_state[count_key] = taken + 1
+            st.rerun(scope="fragment")
+    if photos:
+        st.caption(f"{len(photos)} photo{'s' if len(photos) > 1 else ''} taken")
+        cols = st.columns(4)
+        for i, (name, data) in enumerate(photos):
+            with cols[i % 4]:
+                st.image(data, caption=name)
+                if st.button("Remove", key=f"{key}_rm_{name}", type="tertiary", icon=":material/delete:"):
+                    photos.pop(i)
+                    st.rerun(scope="fragment")
+    return [(f.name, f.getvalue()) for f in uploaded or []] + list(photos)
 
 
 def fmt_time(value) -> str:
@@ -267,9 +302,9 @@ def scan_inputs():
             lecturer_code = st.text_input("Taken by", placeholder="Initials, e.g. AR, or Visiting",
                                           help="Written in row 3 of the course tab.").strip()
 
-        uploaded_files = st.file_uploader(
-            "Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True,
-            help="Add every page of the sheet, e.g. one photo per page for a large class. A PDF can have several pages; every page is read.")
+        scan_files = sheet_input(
+            "manual", help="Add every page of the sheet, e.g. one photo per page for a large class. "
+                           "A PDF can have several pages; every page is read.")
         submitted = st.button("Scan sheet", type="primary", icon=":material/document_scanner:")
 
         if not submitted:
@@ -282,20 +317,19 @@ def scan_inputs():
             return
         run_scan(course=course, sheet_id=sheet_id, lecturers=lecturers, lecturer_code=lecturer_code,
                  academic_year=academic_year, semester=semester, session_type=session_type,
-                 date_val=date_val, time_val=time_val, hours=hours, uploaded_files=uploaded_files)
+                 date_val=date_val, time_val=time_val, hours=hours, scan_files=scan_files)
 
 
 def run_scan(*, course, sheet_id, lecturers, lecturer_code, academic_year, semester, session_type,
-             date_val, time_val, hours, uploaded_files):
+             date_val, time_val, hours, scan_files):
     """Read the uploaded sheet and open the review page; shows what is wrong instead if it can't."""
     if not sheet_id:
         st.error("This level has no attendance sheet for that academic year and semester, so nothing could be saved.")
         return
-    if not uploaded_files:
-        st.error("Upload a photo or PDF of the attendance sheet.")
+    if not scan_files:
+        st.error("Upload or take a photo of the attendance sheet, or upload a PDF.")
         return
 
-    scan_files = [(f.name, f.getvalue()) for f in uploaded_files]
     pages = len(scan_files)
     with st.spinner("Reading the sheet..." if pages == 1 else f"Reading {pages} files..."):
         try:
@@ -398,7 +432,10 @@ def timetable_sessions():
             info = {"status": "error", "message": "The timetable could not be read right now."}
     if info["status"] != "ok":
         hint = " Set it under **Setup → Academic term**." if user["role"] == "admin" else " Ask an administrator to set it."
-        st.info(info["message"] + (hint if info["status"] != "error" else "")
+        if info["status"] == "error" and info.get("fixable"):
+            hint = (" Check the timetable sheet and **Timetable tabs to read** under **Setup → Academic term**."
+                    if user["role"] == "admin" else " Ask an administrator to check the timetable settings.")
+        st.info(info["message"] + (hint if info["status"] != "error" or info.get("fixable") else "")
                 + " You can still enter attendance manually.")
         return
     for w in info["warnings"]:
@@ -415,16 +452,37 @@ def timetable_sessions():
         st.caption(f"{day:%A %d/%m/%Y} &middot; {len(sessions)} session{'s' if len(sessions) != 1 else ''} "
                    f"&middot; {saved} saved &middot; {pending} not entered &middot; "
                    f"{info['academic_year']} Semester {info['semester']}")
+        unmatched = sum(1 for s in sessions if not s["candidates"])
+        if unmatched:
+            st.caption(f"{unmatched} session{'s' if unmatched > 1 else ''} could not be matched to a course: "
+                       "choose the course and lecturer on the card. "
+                       + ("To fill them in automatically, give staff their timetable initials (Setup → Staff) and "
+                          "assign them to courses (Setup → Course lecturers)." if user["role"] == "admin" else ""))
         courses = {c["code"]: c for c in academics.list_courses()}
         for i, s in enumerate(sessions):
             timetable_session_card(f"tt_{day:%Y%m%d}_{i}", s, courses, info["academic_year"], info["semester"])
 
-    if info["unresolved"]:
-        with st.expander(f"Timetable entries not listed ({len(info['unresolved'])})"):
-            st.caption("These can't be matched to a course. Enter their attendance manually, or give the lecturer "
-                       "timetable initials (Setup → Staff) and assign them to the course (Setup → Course lecturers).")
-            for entry, why in sorted(info["unresolved"].items()):
-                st.markdown(f"- {entry}: {why}")
+
+def taken_by_input(key: str, course, academic_year: str, initials: str) -> str:
+    """Who took the session: the course's lecturers first, then other current staff, or typed initials."""
+    def label(m):
+        return m["name"] + (f" ({m['short_code']})" if m["short_code"] else "")
+
+    people = academics.lecturer_options(course["id"], academic_year) if course else []
+    names = {label(m) for m in people}
+    people += [m for m in academics.list_staff(active_only=True) if label(m) not in names]
+    codes = {label(m): m["short_code"] or m["name"] for m in people}
+    options = list(codes)
+    match = next((i for i, m in enumerate(people)
+                  if initials and (m["short_code"] or "").upper() == initials.upper()), None)
+    if match is None and initials:
+        options.insert(0, initials)  # as written in the timetable
+        match = 0
+    chosen = st.selectbox("Taken by", options, index=match, accept_new_options=True,
+                          key=f"{key}_by_{course['id'] if course else 0}",
+                          placeholder="Choose, or type initials, e.g. AR or Visiting",
+                          help="Written in row 3 of the course tab, as the lecturer's timetable initials.")
+    return codes.get(chosen, (chosen or "").strip())
 
 
 def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str, semester: str):
@@ -437,6 +495,8 @@ def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str,
         if s["reason"]:
             details.append(s["reason"])
         st.caption(" · ".join(d for d in details if d))
+        if s["unmatched"]:
+            st.caption(f":material/info: Not matched to a course ({s['unmatched']}). Choose the course below.")
 
         if s["status"] != "pending":
             label = "Scan again" if s["status"] == "saved" else "Scan anyway"
@@ -444,39 +504,29 @@ def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str,
                 return
 
         known = [c for c in s["candidates"] if c in courses]
-        if not known:
-            st.warning(f"{s['courses']} is not in the course list. "
-                       + ("Add it under **Setup → Courses**" if user["role"] == "admin" else "Ask an administrator to add it")
-                       + ", or enter this session manually.")
-            return
-        if len(known) > 1:
-            course = st.selectbox("Course", [courses[c] for c in known], index=None, format_func=course_label,
-                                  placeholder="Which course was this session?", key=f"{key}_course",
-                                  help="The timetable entry can stand for more than one course.")
-        else:
+        if len(known) == 1:
             course = courses[known[0]]
+        else:
+            # Several possible courses, or none matched: offer those of the entry's groups.
+            choices = known or [c for c in courses.values() if c["is_active"]
+                                and f"{c['level']}{c['stream']}" in s["groups"]]
+            if not choices:
+                choices = [c for c in courses.values() if c["is_active"]]
+            course = st.selectbox("Course", choices, index=None, format_func=course_label,
+                                  placeholder="Which course was this session?", key=f"{key}_course",
+                                  help="The timetable entry can stand for more than one course." if known else
+                                       "Courses of " + (" & ".join(s["groups"]) or "every level") + ".")
 
-        with st.expander("Session details from the timetable"):
+        with st.expander("Session details from the timetable", expanded=bool(s["unmatched"])):
             c1, c2, c3 = st.columns([3, 3, 2])
             session_type = c1.selectbox("Session type", ["Theory", "Practical"],
                                         index=1 if s["kind"] == "Practical" else 0, key=f"{key}_type")
             time_val = c2.time_input("Start time", value=s["start"], step=timedelta(minutes=15), key=f"{key}_time")
             hours = c3.number_input("Hours", min_value=1, max_value=4, value=hours, step=1, key=f"{key}_hours")
-            options = academics.lecturer_options(course["id"], academic_year) if course else []
-            if options:
-                match = next((i for i, m in enumerate(options)
-                              if (m["short_code"] or "").upper() == s["lecturer"].upper()), 0)
-                taken_by = st.selectbox(
-                    "Taken by", options, index=match, key=f"{key}_by_{course['id']}",
-                    format_func=lambda m: m["name"] + (f" ({m['short_code']})" if m["short_code"] else ""))
-                lecturer_code = taken_by["short_code"] or taken_by["name"]
-            else:
-                lecturer_code = st.text_input("Taken by", value=s["lecturer"], key=f"{key}_by").strip()
+            lecturer_code = taken_by_input(key, course, academic_year, s["lecturer"])
 
-        uploaded_files = st.file_uploader(
-            "Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
-            accept_multiple_files=True, key=f"{key}_files",
-            help="Add every page of the sheet. A PDF can have several pages; every page is read.")
+        scan_files = sheet_input(key, help="Add every page of the sheet. A PDF can have several pages; "
+                                           "every page is read.")
         if not st.button("Scan sheet", type="primary", icon=":material/document_scanner:", key=f"{key}_scan"):
             return
         if not course:
@@ -486,7 +536,7 @@ def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str,
         run_scan(course=course, sheet_id=sheet_id, lecturers=academics.lecturers_for(course["id"], academic_year),
                  lecturer_code=lecturer_code, academic_year=academic_year, semester=semester,
                  session_type=session_type, date_val=s["date"], time_val=time_val, hours=hours,
-                 uploaded_files=uploaded_files)
+                 scan_files=scan_files)
 
 
 def review_page():
