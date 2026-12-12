@@ -406,7 +406,10 @@ def find_missing(expected: list[dict], submissions: list[dict], exemptions: list
                     continue
                 for sub in subs:
                     if not sub[2] and sub[0] in s["candidates"] and (not exact or sub[1] == s["time"]):
-                        sub[2] = True
+                        # A shared session (3S & 3M) is saved once per course: use up all of them.
+                        for other in subs:
+                            if other[1] == sub[1] and other[0] in s["candidates"]:
+                                other[2] = True
                         recorded.add(i)
                         break
         missing += [s for i, s in enumerate(sessions) if i not in recorded]
@@ -531,7 +534,10 @@ def sessions_on(day: date) -> dict:
         reason = holiday or not_held.get((s["label"], s["time"]))
         s["status"] = "not_held" if reason else "pending" if id(s) in pending else "saved"
         s["reason"] = reason or ""
-        s["courses"] = " / ".join(s["candidates"]) or " & ".join(s["groups"]) or "/".join(s["codes"])
+        groups_of = [f"{courses[c]['level']}{courses[c]['stream']}" for c in s["candidates"] if c in courses]
+        joint = len(groups_of) > 1 and len(set(groups_of)) == len(groups_of)  # one course per group
+        s["courses"] = ((" & " if joint else " / ").join(s["candidates"]) or " & ".join(s["groups"])
+                        or "/".join(s["codes"]))
         s["titles"] = " / ".join(dict.fromkeys(courses[c]["title"] for c in s["candidates"] if c in courses))
         s["lecturer_name"] = initials.get(s["lecturer"].upper(), s["lecturer"])
     expected.sort(key=lambda s: (s["start"], s["label"]))

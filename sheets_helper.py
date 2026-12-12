@@ -425,6 +425,7 @@ def update_attendance(
     department: str = "Computer Science",
     low_attendance: float = LOW_ATTENDANCE,
     absent_format: dict | None = None,
+    create_tab: bool = True,
 ) -> dict:
     """Write one session's attendance into the course tab of the level's attendance sheet.
 
@@ -433,12 +434,19 @@ def update_attendance(
     Creates the course tab, and the level's summary tab, if they don't exist.
     department is written in new summary tabs; low_attendance (0-1) is the highlight threshold in new tabs.
     absent_format {"style": fill|font|both|none, "fill": "#RRGGBB", "font": "#RRGGBB"} colours the "Ab" cells.
+    create_tab False refuses to create a missing course tab (for a session shared by several courses, where
+    the students on the sheet are not all the course's).
     Returns {"matched", "unmatched", "tab", "created"}; raises SheetError if nothing could be written.
     """
     spreadsheet = open_attendance_sheet(sheet_id, f"Level {group[:1]}")
     titles = [ws.title for ws in spreadsheet.worksheets()]
     tab = find_course_tab(titles, course_code, session_type)
     created = tab is None
+    if created and not create_tab:
+        raise SheetError(
+            f"The Level {group[:1]} attendance sheet has no '{course_code}' tab. This session is shared with "
+            "other courses, so the app can't tell which students on the sheet are this course's. Add the tab "
+            "with its students (registration numbers in column B from row 7), then scan again.")
     if created:
         ws = _create_course_tab(spreadsheet, course_code, course_title, academic_year, semester,
                                 sorted(attendance_records), threshold=low_attendance)

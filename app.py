@@ -62,48 +62,72 @@ def flash(message: str):
 def clear_scan():
     for key in ("attendance_records", "form_data", "scan_files", "review_editor"):
         st.session_state.pop(key, None)
-    for key in [k for k in st.session_state if k.startswith(("photos_", "camn_", "camopen_"))]:
-        del st.session_state[key]  # camera photos taken for a sheet
+    for key in [k for k in st.session_state if k.startswith(("pages_", "pagen_", "sheetmode_"))]:
+        del st.session_state[key]  # pages added for a sheet
+
+
+SHEET_TYPES = ["jpg", "jpeg", "png", "webp", "pdf"]
+ADD_OPTIONS = {"upload": ":material/upload_file: Upload photos or PDF", "camera": ":material/photo_camera: Take a photo"}
 
 
 def sheet_input(key: str, help: str) -> list[tuple[str, bytes]]:
-    """Upload box plus camera for the pages of one attendance sheet. Returns [(file name, bytes)].
+    """The pages of one attendance sheet, added by upload or camera. Returns [(file name, bytes)].
 
-    The camera takes one photo at a time; each is kept below it, so a sheet of several pages is
-    photographed page by page. Must be called inside a fragment.
+    An "Add" menu opens either the upload box or the camera. Everything added is kept in one list
+    below, so switching between the two loses nothing. Must be called inside a fragment.
     """
-    photos_key, count_key, open_key = f"photos_{key}", f"camn_{key}", f"camopen_{key}"
-    photos = st.session_state.setdefault(photos_key, [])
-    taken = st.session_state.get(count_key, 0)
-    camera_open = st.session_state.get(open_key, False)
+    pages_key, count_key, mode_key = f"pages_{key}", f"pagen_{key}", f"sheetmode_{key}"
+    pages = st.session_state.setdefault(pages_key, [])
+    added = st.session_state.get(count_key, 0)  # also gives the inputs a fresh key after each addition
 
-    upload_col, camera_col = st.columns([4, 1], vertical_alignment="center")
-    uploaded = upload_col.file_uploader("Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
-                                        accept_multiple_files=True, key=f"{key}_files", help=help)
-    if camera_col.button("Close camera" if camera_open else "Capture", key=f"{key}_camera_btn", width="stretch",
-                         icon=":material/close:" if camera_open else ":material/photo_camera:",
-                         help=None if camera_open else "Take photos of the sheet with this device's camera."):
-        st.session_state[open_key] = not camera_open
+    with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+        st.markdown("Attendance sheet (photos or PDF)", help=help)
+        choice = st.menu_button("Add", list(ADD_OPTIONS), format_func=ADD_OPTIONS.get, key=f"{key}_add",
+                                icon=":material/attach_file:", help="Upload files, or take photos with this device's camera.")
+    if choice:
+        st.session_state[mode_key] = choice
+    mode = st.session_state.get(mode_key)
+
+    def keep(new_pages, close: bool):
+        pages.extend(new_pages)
+        st.session_state[count_key] = added + 1
+        if close:
+            st.session_state.pop(mode_key, None)
         st.rerun(scope="fragment")
-    if camera_open:
-        # A new key after each photo empties the camera for the next page.
-        shot = st.camera_input("Photo of the sheet", key=f"{key}_cam{taken}",
-                               help="Take one photo per page, with the whole page in view and well lit. "
-                                    "Each photo is kept below; then take the next page.")
+
+    if mode == "upload":
+        files = st.file_uploader("Upload the pages", type=SHEET_TYPES, accept_multiple_files=True,
+                                 key=f"{key}_files{added}", label_visibility="collapsed")
+        if files:
+            keep([(f.name, f.getvalue()) for f in files], close=True)
+    elif mode == "camera":
+        shot = st.camera_input("Photo of the sheet", key=f"{key}_cam{added}", label_visibility="collapsed")
+        st.caption("Take one photo per page, with the whole page in view and well lit. Each photo is added below; "
+                   "then take the next page.")
         if shot:
-            photos.append((f"Camera photo {taken + 1}.jpg", shot.getvalue()))
-            st.session_state[count_key] = taken + 1
-            st.rerun(scope="fragment")
-    if photos:
-        st.caption(f"{len(photos)} photo{'s' if len(photos) > 1 else ''} taken")
+            photo_no = sum(1 for name, _ in pages if name.startswith("Camera photo")) + 1
+            keep([(f"Camera photo {photo_no}.jpg", shot.getvalue())], close=False)
+    if mode and st.button("Close", key=f"{key}_close", type="tertiary", icon=":material/close:"):
+        st.session_state.pop(mode_key, None)
+        st.rerun(scope="fragment")
+
+    if pages:
+        st.caption(f"{len(pages)} page{'s' if len(pages) > 1 else ''} added")
         cols = st.columns(4)
-        for i, (name, data) in enumerate(photos):
+        for i, (name, data) in enumerate(pages):
             with cols[i % 4]:
-                st.image(data, caption=name)
-                if st.button("Remove", key=f"{key}_rm_{name}", type="tertiary", icon=":material/delete:"):
-                    photos.pop(i)
+                if is_pdf(data):
+                    st.markdown(f":material/picture_as_pdf: {name}")
+                else:
+                    try:
+                        st.image(data, caption=name)
+                    except Exception:  # not an image the browser can show; the scan will say if it can't read it
+                        st.markdown(f":material/image_not_supported: {name}")
+                if st.button("Remove", key=f"{key}_rm_{i}_{added}", type="tertiary", icon=":material/delete:"):
+                    pages.pop(i)
+                    st.session_state[count_key] = added + 1
                     st.rerun(scope="fragment")
-    return [(f.name, f.getvalue()) for f in uploaded or []] + list(photos)
+    return list(pages)
 
 
 def fmt_time(value) -> str:
@@ -322,19 +346,29 @@ def scan_inputs():
         if not course:
             st.error("Choose a course.")
             return
-        run_scan(course=course, sheet_id=sheet_id, lecturers=lecturers, lecturer_code=lecturer_code,
+        run_scan(courses=[course], lecturer_code=lecturer_code,
                  academic_year=academic_year, semester=semester, session_type=session_type,
                  date_val=date_val, time_val=time_val, hours=hours, scan_files=scan_files)
 
 
-def run_scan(*, course, sheet_id, lecturers, lecturer_code, academic_year, semester, session_type,
+def run_scan(*, courses, lecturer_code, academic_year, semester, session_type,
              date_val, time_val, hours, scan_files):
-    """Read the uploaded sheet and open the review page; shows what is wrong instead if it can't."""
-    if not sheet_id:
-        st.error("This level has no attendance sheet for that academic year and semester, so nothing could be saved.")
+    """Read the uploaded sheet and open the review page; shows what is wrong instead if it can't.
+
+    courses: the course(s) of the session. A session shared by several groups (e.g. 3S & 3M) has one
+    course per group, all on the same signed sheet; each student is saved in the tab that lists them.
+    """
+    targets = []
+    for c in courses:
+        sheet_id = academics.attendance_sheet_for(c["level"], academic_year, semester)
+        targets.append({"code": c["code"], "title": c["title"], "group": academics.group_label(c["level"], c["stream"]),
+                        "sheet_id": sheet_id, "lecturers": academics.lecturers_for(c["id"], academic_year)})
+    if missing := sorted({f"Level {t['group'][:1]}" for t in targets if not t["sheet_id"]}):
+        st.error(f"{' and '.join(missing)} {'has' if len(missing) == 1 else 'have'} no attendance sheet for "
+                 f"{academic_year} Semester {semester}, so nothing could be saved.")
         return
     if not scan_files:
-        st.error("Upload or take a photo of the attendance sheet, or upload a PDF.")
+        st.error("Add the attendance sheet first: use **Add** to upload photos or a PDF, or take photos.")
         return
 
     pages = len(scan_files)
@@ -356,11 +390,9 @@ def run_scan(*, course, sheet_id, lecturers, lecturer_code, academic_year, semes
     st.session_state.attendance_records = records
     st.session_state.scan_files = scan_files
     st.session_state.form_data = {
-        "course_code": course["code"],
-        "course_title": course["title"],
-        "group": academics.group_label(course["level"], course["stream"]),
-        "sheet_id": sheet_id,
-        "lecturers": lecturers,
+        "courses": targets,
+        "course_code": " & ".join(t["code"] for t in targets),
+        "course_title": " & ".join(dict.fromkeys(t["title"] for t in targets)),
         "lecturer_code": lecturer_code,
         "start_time": time_val,
         "hours": int(hours),
@@ -492,6 +524,33 @@ def taken_by_input(key: str, course, academic_year: str, initials: str) -> str:
     return codes.get(chosen, (chosen or "").strip())
 
 
+def session_courses(key: str, s: dict, courses: dict) -> list[dict]:
+    """The course(s) of a timetable session: one per group for a shared session such as 3S & 3M.
+
+    Courses the timetable points to are chosen already when there is one per group; the rest are chosen here.
+    """
+    known = [courses[c] for c in s["candidates"] if c in courses]
+    by_group: dict[str, list] = {}
+    for c in known:
+        by_group.setdefault(f"{c['level']}{c['stream']}", []).append(c)
+    default = [cs[0] for cs in by_group.values() if len(cs) == 1]
+    if known and len(default) == len(known) and (len(default) >= len(s["groups"]) or not s["groups"]):
+        return default  # nothing to choose
+
+    options = known + [c for c in courses.values() if c["is_active"] and c not in known
+                       and f"{c['level']}{c['stream']}" in s["groups"]]
+    if not options:
+        options = [c for c in courses.values() if c["is_active"]]
+    groups = " & ".join(s["groups"])
+    return st.multiselect(
+        "Courses" if len(s["groups"]) > 1 else "Course", options, default=default, format_func=course_label,
+        key=f"{key}_courses", placeholder="Which course was this session?" if len(s["groups"]) < 2
+        else f"One course for each group: {groups}",
+        help=(f"A session shared by {groups}: choose the course of each group. Each student is saved in the "
+              "tab of the course that lists them.") if len(s["groups"]) > 1 else
+             "The timetable entry can stand for more than one course." if known else f"Courses of {groups or 'every level'}.")
+
+
 def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str, semester: str):
     user = current_user()
     hours = min(max(int(s.get("hours", 1)), 1), 4)
@@ -510,19 +569,8 @@ def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str,
             if not st.toggle(label, key=f"{key}_again"):
                 return
 
-        known = [c for c in s["candidates"] if c in courses]
-        if len(known) == 1:
-            course = courses[known[0]]
-        else:
-            # Several possible courses, or none matched: offer those of the entry's groups.
-            choices = known or [c for c in courses.values() if c["is_active"]
-                                and f"{c['level']}{c['stream']}" in s["groups"]]
-            if not choices:
-                choices = [c for c in courses.values() if c["is_active"]]
-            course = st.selectbox("Course", choices, index=None, format_func=course_label,
-                                  placeholder="Which course was this session?", key=f"{key}_course",
-                                  help="The timetable entry can stand for more than one course." if known else
-                                       "Courses of " + (" & ".join(s["groups"]) or "every level") + ".")
+        chosen = session_courses(key, s, courses)
+        course = chosen[0] if chosen else None  # whose lecturers are offered under "Taken by"
 
         with st.expander("Session details from the timetable", expanded=bool(s["unmatched"])):
             c1, c2, c3 = st.columns([3, 3, 2])
@@ -536,12 +584,10 @@ def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str,
                                            "every page is read.")
         if not st.button("Scan sheet", type="primary", icon=":material/document_scanner:", key=f"{key}_scan"):
             return
-        if not course:
-            st.error("Choose which course this session was.")
+        if not chosen:
+            st.error("Choose the course" + ("s" if len(s["groups"]) > 1 else "") + " of this session.")
             return
-        sheet_id = academics.attendance_sheet_for(course["level"], academic_year, semester)
-        run_scan(course=course, sheet_id=sheet_id, lecturers=academics.lecturers_for(course["id"], academic_year),
-                 lecturer_code=lecturer_code, academic_year=academic_year, semester=semester,
+        run_scan(courses=chosen, lecturer_code=lecturer_code, academic_year=academic_year, semester=semester,
                  session_type=session_type, date_val=s["date"], time_val=time_val, hours=hours,
                  scan_files=scan_files)
 
@@ -558,7 +604,7 @@ def review_page():
     page_title("Review attendance", subtitle)
 
     previous = [
-        s for s in audit.list_submissions(fd["course_code"], fd["session_date"], fd["session_date"])
+        s for t in fd["courses"] for s in audit.list_submissions(t["code"], fd["session_date"], fd["session_date"])
         if s["session_time"] == fd["time"]
     ]
     if previous:
@@ -567,6 +613,9 @@ def review_page():
             f"This session was already saved by {p['saved_by']} on {fmt_time(p['saved_at'])}. "
             "Saving again will overwrite the statuses in that column."
         )
+    if len(fd["courses"]) > 1:
+        st.info("This session is shared by " + " and ".join(f"**{t['code']}** ({t['group']})" for t in fd["courses"])
+                + ". Each student is saved in the tab of the course that lists them.")
 
     table = pd.DataFrame(
         [
@@ -620,60 +669,89 @@ def review_page():
 def save_attendance(fd: dict, records: dict):
     user = current_user()
     general = academics.get_general_settings()
+    shared = len(fd["courses"]) > 1
+    saved, problems = [], []  # (course, result) and messages
     with st.spinner("Saving to Google Sheet..."):
-        try:
-            result = update_attendance(
-                sheet_id=fd["sheet_id"], group=fd["group"],
-                course_code=fd["course_code"], course_title=fd["course_title"],
-                academic_year=fd["academic_year"], semester=fd["semester"],
-                session_type=fd["session_type"], lecturer=fd["lecturer_code"],
-                session_date=fd["session_date"], start_time=fd["start_time"], hours=fd["hours"],
-                attendance_records=records,
-                department=general["department"], low_attendance=general["low_attendance"] / 100,
-                absent_format={"style": general["absent_style"], "fill": general["absent_fill"],
-                               "font": general["absent_font"]},
-            )
-        except SheetError as e:
-            st.error(str(e))
-            return
-        except Exception:
-            log.exception("Saving to Google Sheets failed")
-            st.error("Could not reach Google Sheets. Nothing was saved; please try again.")
-            return
+        for t in fd["courses"]:
+            try:
+                result = update_attendance(
+                    sheet_id=t["sheet_id"], group=t["group"],
+                    course_code=t["code"], course_title=t["title"],
+                    academic_year=fd["academic_year"], semester=fd["semester"],
+                    session_type=fd["session_type"], lecturer=fd["lecturer_code"],
+                    session_date=fd["session_date"], start_time=fd["start_time"], hours=fd["hours"],
+                    attendance_records=records,
+                    department=general["department"], low_attendance=general["low_attendance"] / 100,
+                    absent_format={"style": general["absent_style"], "fill": general["absent_fill"],
+                                   "font": general["absent_font"]},
+                    create_tab=not shared,
+                )
+                saved.append((t, result))
+            except SheetError as e:
+                problems.append(f"{t['code']}: {e}" if shared else str(e))
+            except Exception:
+                log.exception("Saving %s to Google Sheets failed", t["code"])
+                problems.append(f"{t['code']}: could not reach Google Sheets." if shared
+                                else "Could not reach Google Sheets. Nothing was saved; please try again.")
 
-    try:
-        audit.save_submission(
-            course_code=fd["course_code"],
-            session_type=fd["session_type"],
-            session_date=fd["session_date"],
-            session_time=fd["time"],
-            hours=fd["hours"],
-            academic_year=fd["academic_year"],
-            semester=fd["semester"],
-            records=records,
-            unmatched=result["unmatched"],
-            saved_by=user["email"],
-        )
-    except Exception:
-        # The sheet is already updated; don't make the user save twice.
-        log.exception("Attendance saved to the sheet but not recorded in the database")
+    if not saved:
+        for message in problems:
+            st.error(message)
+        return
+
+    found = {str(r).strip().upper() for _, result in saved for r in result["matched"]}
+    unmatched = [r for r in records if str(r).strip().upper() not in found]
+    for t, result in saved:
+        mine = {r for r in result["matched"]}
+        try:
+            audit.save_submission(
+                course_code=t["code"],
+                session_type=fd["session_type"],
+                session_date=fd["session_date"],
+                session_time=fd["time"],
+                hours=fd["hours"],
+                academic_year=fd["academic_year"],
+                semester=fd["semester"],
+                records={r: v for r, v in records.items() if r in mine} if shared else records,
+                unmatched=unmatched,
+                saved_by=user["email"],
+            )
+        except Exception:
+            # The sheet is already updated; don't make the user save twice.
+            log.exception("Attendance saved to the sheet but not recorded in the database")
 
     refresh_missing()
     clear_scan()
-    if result["unmatched"]:
-        st.session_state.unmatched_notice = (result["tab"], result["unmatched"])
-    flash(f"Attendance saved for {fd['course_code']} ({fd['date']}) in the '{result['tab']}' tab"
-          + (", which was created with the students on this sheet." if result["created"] else "."))
+    tabs = [result["tab"] for _, result in saved]
+    if unmatched:
+        st.session_state.unmatched_notice = (" / ".join(tabs), unmatched)
+    if problems:
+        st.session_state.save_problems = problems
+    if shared:
+        flash(f"Attendance saved ({fd['date']}): " + "; ".join(
+            f"{t['code']} {len(result['matched'])} students in '{result['tab']}'" for t, result in saved) + ".")
+    else:
+        t, result = saved[0]
+        flash(f"Attendance saved for {t['code']} ({fd['date']}) in the '{result['tab']}' tab"
+              + (", which was created with the students on this sheet." if result["created"] else "."))
     st.rerun()
 
 
 def unmatched_notice():
+    if "save_problems" in st.session_state:
+        with st.container(key="narrow_problems"):
+            st.error("Not saved: " + " ".join(st.session_state.save_problems)
+                     + " The other course(s) were saved; fix this and scan the sheet again for the rest.")
+            if st.button("Dismiss", type="tertiary", key="dismiss_problems"):
+                del st.session_state.save_problems
+                st.rerun()
     if "unmatched_notice" not in st.session_state:
         return
     course, regs = st.session_state.unmatched_notice
     with st.container(key="narrow_notice"):
         st.warning(
-            f"{len(regs)} registration number(s) were not found in the '{course}' tab and were not saved: "
+            f"{len(regs)} registration number(s) were not found in the '{course}' tab"
+            + ("s" if " / " in course else "") + " and were not saved: "
             + ", ".join(regs)
             + ". Add them to the sheet or check how they were read, then scan again."
         )
