@@ -25,7 +25,7 @@ import json
 import logging
 import re
 import time as _time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta
 from typing import Optional
 
@@ -65,6 +65,7 @@ class Entry:
     kind: str = "Theory"  # or "Practical"
     codes: tuple[str, ...] = ()  # course codes written in the cell, if any
     tab: str = ""
+    hours: int = 1  # consecutive slots the class takes, e.g. 3 for a 9 AM - 12 noon practical
 
     @property
     def start_time(self) -> time:
@@ -198,6 +199,7 @@ def parse_grid(values: list[list[str]], tab: str = "") -> tuple[list[Entry], lis
         before = slot_times[i - 1] if i else None
         gap = (t.hour * 60 + t.minute) - (before.hour * 60 + before.minute) if before else None
         previous_slot[t] = before if gap and gap <= 120 else None
+    next_slot = {before: t for t, before in previous_slot.items() if before}
 
     found: dict[tuple, Entry] = {}
     warnings: list[str] = []
@@ -232,7 +234,10 @@ def parse_grid(values: list[list[str]], tab: str = "") -> tuple[list[Entry], lis
         for t, entry, key in cells:
             if key in seen_at.get(previous_slot[t], set()):
                 continue  # continues from the slot before
-            found.setdefault((day, entry.start) + key, entry)
+            hours, nxt = 1, next_slot.get(t)
+            while nxt and key in seen_at.get(nxt, set()):
+                hours, nxt = hours + 1, next_slot.get(nxt)
+            found.setdefault((day, entry.start) + key, replace(entry, hours=hours))
 
     entries = sorted(found.values(), key=lambda e: (e.day, e.start, e.groups, e.lecturer))
     if not entries:
@@ -361,7 +366,7 @@ def expected_sessions(all_versions, start: date, end: Optional[date], cutoff: da
                 continue
             sessions.append({"date": d, "time": format_time(e.start_time), "start": e.start_time,
                              "label": e.label, "groups": e.groups, "lecturer": e.lecturer,
-                             "kind": e.kind, "candidates": candidates})
+                             "kind": e.kind, "hours": e.hours, "candidates": candidates})
         d += timedelta(days=1)
     return sessions, unresolved
 
@@ -442,6 +447,79 @@ def remove_exemption(exemption_id: int, actor: str):
             s.delete(e)
 
 
+# ---------------------------------------------------------------- Reading the current term's timetable
+
+def _term_versions(year: str, semester: str, details: dict, force: bool = False) -> tuple[list, list[str], bool]:
+    """Every stored timetable version of the term, after storing the sheet as it is now if it changed.
+
+    Returns (versions, warnings, read_ok): the notes from reading the sheet, or why it could not be read.
+    """
+    from config import local_timezone
+    from sheets_helper import SheetError
+
+    try:
+        entries, warnings = read_timetable(details["timetable_sheet"], details["timetable_tabs"], force)
+        if entries:
+            record_version(year, semester, entries, datetime.now(local_timezone()).date())
+    except SheetError as e:  # a setup problem with a clear fix: no traceback needed
+        log.warning("Could not read the timetable: %s", e)
+        warnings = [f"{e} Until then, the last copy read is used."]
+    except Exception as e:
+        log.exception("Could not read the timetable")
+        warnings = [f"Could not read the timetable sheet just now ({e}); using the last copy read."]
+    else:
+        return versions(year, semester), warnings, True
+    return versions(year, semester), warnings, False
+
+
+def sessions_on(day: date) -> dict:
+    """The current term's timetabled sessions on one day, each with whether its attendance is saved.
+
+    status is "ok", or one of "no_term", "no_timetable", "error" with a message.
+    Each session has status "saved", "not_held" (with "reason") or "pending".
+    """
+    import academics
+    import audit
+    from config import local_timezone
+
+    year, semester = academics.get_term()
+    result = {"status": "ok", "message": "", "academic_year": year, "semester": semester, "sessions": [],
+              "unresolved": {}, "warnings": [], "holiday": ""}
+    if not year:
+        return result | {"status": "no_term", "message": "The current academic year and semester are not set."}
+    details = academics.get_term_details(year, semester)
+    if not details["timetable_sheet"]:
+        return result | {"status": "no_timetable",
+                         "message": f"No timetable sheet is set for {year} Semester {semester}."}
+
+    all_versions, warnings, read_ok = _term_versions(year, semester, details)
+    if read_ok:
+        warnings = []  # notes about the whole sheet belong on the Setup and Missing pages
+    if not all_versions:
+        return result | {"status": "error", "message": warnings[0] if warnings else "The timetable has no classes."}
+
+    courses = {c["code"]: c for c in academics.list_courses()}
+    by_initials = academics.courses_by_initials(year)
+    end_of_day = datetime.combine(day, time.max, tzinfo=local_timezone())
+    expected, unresolved = expected_sessions(all_versions, day, day, end_of_day, courses, by_initials)
+    exemptions = [e for e in list_exemptions(day) if e["session_date"] == day]
+    submissions = audit.list_submissions(start=day, end=day, limit=10_000)
+    pending = {id(m) for m in find_missing(expected, submissions, exemptions)}
+
+    holiday = next((e["reason"] for e in exemptions if e["course_code"] == "*"), "")
+    not_held = {(e["course_code"], e["start_time"]): e["reason"] for e in exemptions}
+    initials = academics.staff_initials()
+    for s in expected:
+        reason = holiday or not_held.get((s["label"], s["time"]))
+        s["status"] = "not_held" if reason else "pending" if id(s) in pending else "saved"
+        s["reason"] = reason or ""
+        s["courses"] = " / ".join(s["candidates"])
+        s["titles"] = " / ".join(dict.fromkeys(courses[c]["title"] for c in s["candidates"] if c in courses))
+        s["lecturer_name"] = initials.get(s["lecturer"].upper(), s["lecturer"])
+    expected.sort(key=lambda s: (s["start"], s["label"]))
+    return result | {"sessions": expected, "unresolved": unresolved, "warnings": warnings, "holiday": holiday}
+
+
 # ---------------------------------------------------------------- Report for the current term
 
 def missing_report(force: bool = False) -> dict:
@@ -465,19 +543,7 @@ def missing_report(force: bool = False) -> dict:
         return report | {"status": "no_timetable", "message": f"No timetable sheet is set for {year} Semester {semester}."}
 
     now = datetime.now(local_timezone())
-    try:
-        entries, warnings = read_timetable(details["timetable_sheet"], details["timetable_tabs"], force)
-        if entries:
-            record_version(year, semester, entries, now.date())
-    except Exception as e:
-        from sheets_helper import SheetError
-        if isinstance(e, SheetError):  # a setup problem with a clear fix: no traceback needed
-            log.warning("Could not read the timetable: %s", e)
-            warnings = [f"{e} Until then, the last copy read is used."]
-        else:
-            log.exception("Could not read the timetable")
-            warnings = [f"Could not read the timetable sheet just now ({e}); using the last copy read."]
-    all_versions = versions(year, semester)
+    all_versions, warnings, _ = _term_versions(year, semester, details, force)
     if not all_versions:
         return report | {"status": "error", "message": warnings[0] if warnings else "The timetable has no classes."}
 

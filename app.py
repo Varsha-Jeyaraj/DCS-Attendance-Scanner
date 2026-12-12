@@ -200,7 +200,8 @@ def course_card(course: dict, academic_year: str):
 
 
 def scan_form():
-    page_title("Scan attendance", "Upload a photo or PDF scan of a signed attendance sheet. You can check the result before it is saved.")
+    change_mode_button()
+    page_title("Enter attendance manually", "Upload a photo or PDF scan of a signed attendance sheet. You can check the result before it is saved.")
     scan_inputs()
 
 
@@ -279,50 +280,213 @@ def scan_inputs():
         if not course:
             st.error("Choose a course.")
             return
-        if not sheet_id:
-            st.error("This level has no attendance sheet for that academic year and semester, so nothing could be saved.")
+        run_scan(course=course, sheet_id=sheet_id, lecturers=lecturers, lecturer_code=lecturer_code,
+                 academic_year=academic_year, semester=semester, session_type=session_type,
+                 date_val=date_val, time_val=time_val, hours=hours, uploaded_files=uploaded_files)
+
+
+def run_scan(*, course, sheet_id, lecturers, lecturer_code, academic_year, semester, session_type,
+             date_val, time_val, hours, uploaded_files):
+    """Read the uploaded sheet and open the review page; shows what is wrong instead if it can't."""
+    if not sheet_id:
+        st.error("This level has no attendance sheet for that academic year and semester, so nothing could be saved.")
+        return
+    if not uploaded_files:
+        st.error("Upload a photo or PDF of the attendance sheet.")
+        return
+
+    scan_files = [(f.name, f.getvalue()) for f in uploaded_files]
+    pages = len(scan_files)
+    with st.spinner("Reading the sheet..." if pages == 1 else f"Reading {pages} files..."):
+        try:
+            records = analyze_attendance_sheet(scan_files)
+        except UnreadableFile as e:
+            st.error(str(e))
             return
-        if not uploaded_files:
-            st.error("Upload a photo or PDF of the attendance sheet.")
+        except Exception:
+            log.exception("Scan failed")
+            st.error("The sheet could not be read right now. Please try again in a moment.")
             return
 
-        scan_files = [(f.name, f.getvalue()) for f in uploaded_files]
-        pages = len(scan_files)
-        with st.spinner("Reading the sheet..." if pages == 1 else f"Reading {pages} files..."):
-            try:
-                records = analyze_attendance_sheet(scan_files)
-            except UnreadableFile as e:
-                st.error(str(e))
-                return
-            except Exception:
-                log.exception("Scan failed")
-                st.error("The sheet could not be read right now. Please try again in a moment.")
-                return
+    if not records:
+        st.warning("No attendance records were found in the upload. Try clearer, well-lit photos or scans.")
+        return
 
-        if not records:
-            st.warning("No attendance records were found in the upload. Try clearer, well-lit photos or scans.")
-            return
+    st.session_state.attendance_records = records
+    st.session_state.scan_files = scan_files
+    st.session_state.form_data = {
+        "course_code": course["code"],
+        "course_title": course["title"],
+        "group": academics.group_label(course["level"], course["stream"]),
+        "sheet_id": sheet_id,
+        "lecturers": lecturers,
+        "lecturer_code": lecturer_code,
+        "start_time": time_val,
+        "hours": int(hours),
+        "academic_year": academic_year,
+        "semester": semester,
+        "session_date": date_val,
+        "date": date_val.strftime("%d/%m/%Y"),
+        "day": date_val.strftime("%a"),
+        "time": time_val.strftime("%I:%M %p").lstrip("0"),  # e.g. 4:00 PM
+        "session_type": session_type,
+    }
+    st.rerun()
 
-        st.session_state.attendance_records = records
-        st.session_state.scan_files = scan_files
-        st.session_state.form_data = {
-            "course_code": course["code"],
-            "course_title": course["title"],
-            "group": academics.group_label(course["level"], course["stream"]),
-            "sheet_id": sheet_id,
-            "lecturers": lecturers,
-            "lecturer_code": lecturer_code,
-            "start_time": time_val,
-            "hours": int(hours),
-            "academic_year": academic_year,
-            "semester": semester,
-            "session_date": date_val,
-            "date": date_val.strftime("%d/%m/%Y"),
-            "day": date_val.strftime("%a"),
-            "time": time_val.strftime("%I:%M %p").lstrip("0"),  # e.g. 4:00 PM
-            "session_type": session_type,
-        }
+
+# ---------------------------------------------------------------- Scan: choosing how to enter
+
+def scan_mode_chooser():
+    page_title("Scan attendance", "Upload photos or PDF scans of signed attendance sheets. "
+                                  "You can check each result before it is saved.")
+    c1, c2 = st.columns(2)
+    with c1, st.container(border=True, height="stretch", key="mode_timetable"):
+        st.markdown("**:material/calendar_month: From the timetable**")
+        st.caption("Choose a date to list that day's timetabled sessions with the course, time and lecturer "
+                   "filled in, then upload the sheet for each one.")
+        if st.button("Use the timetable", type="primary", width="stretch"):
+            st.session_state.scan_mode = "timetable"
+            st.rerun()
+    with c2, st.container(border=True, height="stretch", key="mode_manual"):
+        st.markdown("**:material/edit_note: Enter manually**")
+        st.caption("Choose the course, date and time yourself, e.g. for an extra or rescheduled session "
+                   "that is not in the timetable.")
+        if st.button("Enter manually", width="stretch"):
+            st.session_state.scan_mode = "manual"
+            st.rerun()
+
+
+def change_mode_button():
+    if st.button("Change how to enter", icon=":material/arrow_back:", type="tertiary", key="change_mode"):
+        st.session_state.pop("scan_mode", None)
         st.rerun()
+
+
+# ---------------------------------------------------------------- Scan: from the timetable
+
+SESSION_BADGES = {
+    "saved": ":green-badge[:material/check: Saved]",
+    "not_held": ":gray-badge[Not held]",
+    "pending": ":orange-badge[Not entered]",
+}
+
+
+def timetable_scan():
+    change_mode_button()
+    page_title("Scan from the timetable", "Choose a date to list its timetabled sessions. Upload the signed sheet "
+                                          "for each session; you can check each result before it is saved.")
+    timetable_sessions()
+
+
+@st.fragment
+def timetable_sessions():
+    """The day's sessions. A fragment, so changing a field reruns only this part of the page."""
+    st.session_state.last_seen = time.time()
+    user = current_user()
+    # The date is kept while a session is reviewed, so the same day comes back after saving.
+    if "tt_date" not in st.session_state:
+        st.session_state.tt_date = st.session_state.get("tt_day", date.today())
+    with st.container(key="narrow_tt_date"):
+        day = st.date_input("Date", key="tt_date", format="DD/MM/YYYY", max_value=date.today())
+    st.session_state.tt_day = day
+
+    with st.spinner("Reading the timetable..."):
+        try:
+            info = timetable.sessions_on(day)
+        except Exception:
+            log.exception("Listing the timetable failed")
+            info = {"status": "error", "message": "The timetable could not be read right now."}
+    if info["status"] != "ok":
+        hint = " Set it under **Setup → Academic term**." if user["role"] == "admin" else " Ask an administrator to set it."
+        st.info(info["message"] + (hint if info["status"] != "error" else "")
+                + " You can still enter attendance manually.")
+        return
+    for w in info["warnings"]:
+        st.warning(w)
+    if info["holiday"]:
+        st.info(f"{day:%A %d/%m/%Y} is marked as a day without classes: {info['holiday']}.")
+
+    sessions = info["sessions"]
+    if not sessions:
+        st.info(f"No timetabled sessions on {day:%A %d/%m/%Y}.")
+    else:
+        saved = sum(s["status"] == "saved" for s in sessions)
+        pending = sum(s["status"] == "pending" for s in sessions)
+        st.caption(f"{day:%A %d/%m/%Y} &middot; {len(sessions)} session{'s' if len(sessions) != 1 else ''} "
+                   f"&middot; {saved} saved &middot; {pending} not entered &middot; "
+                   f"{info['academic_year']} Semester {info['semester']}")
+        courses = {c["code"]: c for c in academics.list_courses()}
+        for i, s in enumerate(sessions):
+            timetable_session_card(f"tt_{day:%Y%m%d}_{i}", s, courses, info["academic_year"], info["semester"])
+
+    if info["unresolved"]:
+        with st.expander(f"Timetable entries not listed ({len(info['unresolved'])})"):
+            st.caption("These can't be matched to a course. Enter their attendance manually, or give the lecturer "
+                       "timetable initials (Setup → Staff) and assign them to the course (Setup → Course lecturers).")
+            for entry, why in sorted(info["unresolved"].items()):
+                st.markdown(f"- {entry}: {why}")
+
+
+def timetable_session_card(key: str, s: dict, courses: dict, academic_year: str, semester: str):
+    user = current_user()
+    hours = min(max(int(s.get("hours", 1)), 1), 4)
+    with st.container(border=True, key=key):
+        st.markdown(f"**{s['time']}** &middot; **{s['courses']}** &middot; {s['kind']} &middot; "
+                    f"{hours} hour{'s' if hours > 1 else ''} &nbsp; {SESSION_BADGES[s['status']]}")
+        details = [s["titles"], s["lecturer_name"], f"Timetable: {s['label']}"]
+        if s["reason"]:
+            details.append(s["reason"])
+        st.caption(" · ".join(d for d in details if d))
+
+        if s["status"] != "pending":
+            label = "Scan again" if s["status"] == "saved" else "Scan anyway"
+            if not st.toggle(label, key=f"{key}_again"):
+                return
+
+        known = [c for c in s["candidates"] if c in courses]
+        if not known:
+            st.warning(f"{s['courses']} is not in the course list. "
+                       + ("Add it under **Setup → Courses**" if user["role"] == "admin" else "Ask an administrator to add it")
+                       + ", or enter this session manually.")
+            return
+        if len(known) > 1:
+            course = st.selectbox("Course", [courses[c] for c in known], index=None, format_func=course_label,
+                                  placeholder="Which course was this session?", key=f"{key}_course",
+                                  help="The timetable entry can stand for more than one course.")
+        else:
+            course = courses[known[0]]
+
+        with st.expander("Session details from the timetable"):
+            c1, c2, c3 = st.columns([3, 3, 2])
+            session_type = c1.selectbox("Session type", ["Theory", "Practical"],
+                                        index=1 if s["kind"] == "Practical" else 0, key=f"{key}_type")
+            time_val = c2.time_input("Start time", value=s["start"], step=timedelta(minutes=15), key=f"{key}_time")
+            hours = c3.number_input("Hours", min_value=1, max_value=4, value=hours, step=1, key=f"{key}_hours")
+            options = academics.lecturer_options(course["id"], academic_year) if course else []
+            if options:
+                match = next((i for i, m in enumerate(options)
+                              if (m["short_code"] or "").upper() == s["lecturer"].upper()), 0)
+                taken_by = st.selectbox(
+                    "Taken by", options, index=match, key=f"{key}_by_{course['id']}",
+                    format_func=lambda m: m["name"] + (f" ({m['short_code']})" if m["short_code"] else ""))
+                lecturer_code = taken_by["short_code"] or taken_by["name"]
+            else:
+                lecturer_code = st.text_input("Taken by", value=s["lecturer"], key=f"{key}_by").strip()
+
+        uploaded_files = st.file_uploader(
+            "Attendance sheet (photos or PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"],
+            accept_multiple_files=True, key=f"{key}_files",
+            help="Add every page of the sheet. A PDF can have several pages; every page is read.")
+        if not st.button("Scan sheet", type="primary", icon=":material/document_scanner:", key=f"{key}_scan"):
+            return
+        if not course:
+            st.error("Choose which course this session was.")
+            return
+        sheet_id = academics.attendance_sheet_for(course["level"], academic_year, semester)
+        run_scan(course=course, sheet_id=sheet_id, lecturers=academics.lecturers_for(course["id"], academic_year),
+                 lecturer_code=lecturer_code, academic_year=academic_year, semester=semester,
+                 session_type=session_type, date_val=s["date"], time_val=time_val, hours=hours,
+                 uploaded_files=uploaded_files)
 
 
 def review_page():
@@ -1142,9 +1306,15 @@ def change_password_page():
 def scan_page():
     if "attendance_records" in st.session_state:
         review_page()
-    else:
-        unmatched_notice()
+        return
+    unmatched_notice()
+    mode = st.session_state.get("scan_mode")
+    if mode == "timetable":
+        timetable_scan()
+    elif mode == "manual":
         scan_form()
+    else:
+        scan_mode_chooser()
 
 
 def missing_route():
