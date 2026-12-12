@@ -249,6 +249,35 @@ def _low_attendance_rule(ws, r1: int, col: int, inclusive: bool, threshold: floa
     }}}
 
 
+def _rgb(hex_colour: str) -> dict:
+    h = hex_colour.lstrip("#")
+    return {k: int(h[i:i + 2], 16) / 255 for k, i in (("red", 0), ("green", 2), ("blue", 4))}
+
+
+def _status_colours(ws, records: dict, row_of: dict, cols: list[int], absent_format: dict | None) -> list[dict]:
+    """Requests that colour "Ab" cells as set in Setup, and clear the colour of the others.
+
+    Clearing matters when a session is saved again and a student's status changed.
+    """
+    fmt = absent_format or {"style": "fill", "fill": "#00FFFF", "font": "#C00000"}
+    style = fmt.get("style", "fill")
+    absent = {}
+    if style in ("fill", "both"):
+        absent["backgroundColor"] = _rgb(fmt["fill"])
+    if style in ("font", "both"):
+        absent["textFormat"] = {"foregroundColor": _rgb(fmt["font"])}
+    fields = "userEnteredFormat.backgroundColor,userEnteredFormat.textFormat.foregroundColor"
+    requests = []
+    for reg_no, status in records.items():
+        row = row_of.get(str(reg_no).strip().upper())
+        if row is None:
+            continue
+        cell = {"userEnteredFormat": absent if status == "Ab" else {}}
+        for col in cols:
+            requests.append({"repeatCell": {"range": _grid(ws, row, col, row, col), "cell": cell, "fields": fields}})
+    return requests
+
+
 # ---------------------------------------------------------------- Creating tabs
 
 def _semester_label(semester: str) -> str:
@@ -395,6 +424,7 @@ def update_attendance(
     attendance_records: dict,
     department: str = "Computer Science",
     low_attendance: float = LOW_ATTENDANCE,
+    absent_format: dict | None = None,
 ) -> dict:
     """Write one session's attendance into the course tab of the level's attendance sheet.
 
@@ -402,6 +432,7 @@ def update_attendance(
     in date order, then writes each student's status in the row with their registration number.
     Creates the course tab, and the level's summary tab, if they don't exist.
     department is written in new summary tabs; low_attendance (0-1) is the highlight threshold in new tabs.
+    absent_format {"style": fill|font|both|none, "fill": "#RRGGBB", "font": "#RRGGBB"} colours the "Ab" cells.
     Returns {"matched", "unmatched", "tab", "created"}; raises SheetError if nothing could be written.
     """
     spreadsheet = open_attendance_sheet(sheet_id, f"Level {group[:1]}")
@@ -492,6 +523,13 @@ def update_attendance(
             updates.append({"range": rowcol_to_a1(row, existing[slot]), "values": [[status]]})
     ws.batch_update(updates, value_input_option=ValueInputOption.raw)
     log.info("%s: matched %d of %d students, %d hour(s)", tab, len(matched), len(attendance_records), len(slots))
+
+    # Colour the absences. Attendance is already saved, so a problem here is only logged.
+    try:
+        spreadsheet.batch_update({"requests": _status_colours(ws, attendance_records, row_of,
+                                                              [existing[s] for s in slots], absent_format)})
+    except Exception:
+        log.exception("%s: could not colour the absences", tab)
 
     # 4. The level's summary tab. Attendance is already saved, so a problem here is only logged.
     try:

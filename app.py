@@ -630,6 +630,8 @@ def save_attendance(fd: dict, records: dict):
                 session_date=fd["session_date"], start_time=fd["start_time"], hours=fd["hours"],
                 attendance_records=records,
                 department=general["department"], low_attendance=general["low_attendance"] / 100,
+                absent_format={"style": general["absent_style"], "fill": general["absent_fill"],
+                               "font": general["absent_font"]},
             )
         except SheetError as e:
             st.error(str(e))
@@ -1206,9 +1208,22 @@ def general_tab():
         cols = st.columns(len(academics.STREAMS))
         names = {k: col.text_input(f"Stream {k}", value=current["stream_names"][k])
                  for k, col in zip(academics.STREAMS, cols)}
+
+        st.markdown("**Absences in the attendance sheets**")
+        styles = list(academics.ABSENT_STYLES)
+        absent_style = st.radio("How to mark an absence (Ab)", styles, index=styles.index(current["absent_style"]),
+                                format_func=academics.ABSENT_STYLES.get, horizontal=True,
+                                help="Applied to the cells the app writes from now on. Cells already in the "
+                                     "sheets keep their colour until that session is saved again.")
+        c1, c2, _ = st.columns([1, 1, 2])
+        absent_fill = c1.color_picker("Highlight colour", value=current["absent_fill"],
+                                      help="Used with “Highlight the cell” or “Both”.")
+        absent_font = c2.color_picker("Font colour", value=current["absent_font"],
+                                      help="Used with “Change the font colour” or “Both”.")
         if st.form_submit_button("Save settings", type="primary"):
             try:
-                academics.save_general_settings(department, low, names, user["email"])
+                academics.save_general_settings(department, low, names, user["email"], absent_style=absent_style,
+                                                absent_fill=absent_fill, absent_font=absent_font)
                 flash("Settings saved.")
                 st.rerun()
             except academics.SetupError as e:

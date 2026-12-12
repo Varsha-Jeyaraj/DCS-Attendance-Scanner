@@ -126,12 +126,19 @@ LEVELS = (1, 2, 3, 4)
 
 DEFAULT_DEPARTMENT = "Computer Science"
 DEFAULT_LOW_ATTENDANCE = 80  # percent; at or below this a student is highlighted in the sheets
+# How "Ab" cells are marked in the attendance sheets: fill colour, font colour, both, or neither.
+ABSENT_STYLES = {"fill": "Highlight the cell", "font": "Change the font colour", "both": "Both", "none": "No colour"}
+DEFAULT_ABSENT_STYLE = "fill"
+DEFAULT_ABSENT_FILL = "#00FFFF"  # cyan
+DEFAULT_ABSENT_FONT = "#C00000"  # dark red
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 @_cached
 def get_general_settings() -> dict:
     """Department name, low-attendance threshold (percent) and stream names, as set by an admin."""
-    keys = ["department_name", "low_attendance_percent"] + [f"stream_name_{k}" for k in STREAMS]
+    keys = ["department_name", "low_attendance_percent", "absent_style", "absent_fill", "absent_font"] + [
+        f"stream_name_{k}" for k in STREAMS]
     with session_scope() as s:
         values = {row.key: row.value for row in s.scalars(select(Setting).where(Setting.key.in_(keys)))}
     try:
@@ -142,11 +149,19 @@ def get_general_settings() -> dict:
         "department": values.get("department_name") or DEFAULT_DEPARTMENT,
         "low_attendance": low,
         "stream_names": {k: values.get(f"stream_name_{k}") or seed_data.STREAMS.get(k, k) for k in STREAMS},
+        "absent_style": values.get("absent_style") if values.get("absent_style") in ABSENT_STYLES
+        else DEFAULT_ABSENT_STYLE,
+        "absent_fill": values.get("absent_fill") if _HEX_RE.match(values.get("absent_fill") or "")
+        else DEFAULT_ABSENT_FILL,
+        "absent_font": values.get("absent_font") if _HEX_RE.match(values.get("absent_font") or "")
+        else DEFAULT_ABSENT_FONT,
     }
 
 
 @_clears_cache
-def save_general_settings(department: str, low_attendance: int, stream_names: dict, actor: str):
+def save_general_settings(department: str, low_attendance: int, stream_names: dict, actor: str,
+                          absent_style: str = DEFAULT_ABSENT_STYLE, absent_fill: str = DEFAULT_ABSENT_FILL,
+                          absent_font: str = DEFAULT_ABSENT_FONT):
     department = " ".join((department or "").split())
     if not department:
         raise SetupError("Enter the department name.")
@@ -155,13 +170,21 @@ def save_general_settings(department: str, low_attendance: int, stream_names: di
     names = {k: " ".join(str(stream_names.get(k, "")).split()) for k in STREAMS}
     if missing := [k for k, v in names.items() if not v]:
         raise SetupError(f"Enter a name for stream {', '.join(missing)}.")
+    if absent_style not in ABSENT_STYLES:
+        raise SetupError("Choose how absences are marked in the sheets.")
+    if not (_HEX_RE.match(absent_fill or "") and _HEX_RE.match(absent_font or "")):
+        raise SetupError("Choose the colours for absences.")
     with session_scope() as s:
+        _set_setting(s, "absent_style", absent_style, actor)
+        _set_setting(s, "absent_fill", absent_fill.upper(), actor)
+        _set_setting(s, "absent_font", absent_font.upper(), actor)
         _set_setting(s, "department_name", department, actor)
         _set_setting(s, "low_attendance_percent", str(int(low_attendance)), actor)
         for k, v in names.items():
             _set_setting(s, f"stream_name_{k}", v, actor)
         audit.record(s, actor, "settings_changed", "general",
-                     f"{department}; low attendance {int(low_attendance)}%")
+                     f"{department}; low attendance {int(low_attendance)}%; absences: "
+                     f"{ABSENT_STYLES[absent_style].lower()}")
 _SHEET_ID_RE = re.compile(r"/d/([a-zA-Z0-9_-]+)")
 
 
