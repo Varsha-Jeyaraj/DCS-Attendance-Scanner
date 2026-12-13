@@ -27,6 +27,8 @@ from db import User, session_scope, utcnow
 log = logging.getLogger(__name__)
 
 ROLES = ("user", "admin")
+# How each role is shown: "user" is stored, "Not admin" is what people see.
+ROLE_LABELS = {"admin": "Admin", "user": "Not admin"}
 MIN_PASSWORD_LENGTH = 10
 MAX_FAILED_LOGINS = 5
 LOCKOUT_MINUTES = 15

@@ -207,9 +207,9 @@ def first_password_page():
 # ---------------------------------------------------------------- Top bar
 
 def topbar(user, current, missing_count: int = 0):
-    links = [("scan", "Scan"), ("history", "History")]
+    links = [("scan", "Scan")]
     if user["role"] == "admin":
-        links += [("missing", f"Missing ({missing_count})" if missing_count else "Missing"),
+        links += [("history", "History"), ("missing", f"Missing ({missing_count})" if missing_count else "Missing"),
                   ("setup", "Setup"), ("users", "Users"), ("activity", "Activity")]
 
     # Two rows: brand and account menu, then the page links (six links don't fit beside the brand).
@@ -226,7 +226,7 @@ def topbar(user, current, missing_count: int = 0):
         with account, st.container(horizontal=True, horizontal_alignment="right"):
             with st.popover(user["name"], icon=":material/account_circle:"):
                 st.caption("Signed in as")
-                st.markdown(f"**{user['email']}**  \n{user['role'].capitalize()}")
+                st.markdown(f"**{user['email']}**  \n{auth.ROLE_LABELS[user['role']]}")
                 st.page_link(PAGES["password"], label="Change password", icon=":material/key:")
                 if st.button("Sign out", icon=":material/logout:", width="stretch"):
                     logout()
@@ -1354,11 +1354,11 @@ def users_page():
         c1, c2, c3, c4 = st.columns([4, 3, 2, 2], vertical_alignment="bottom")
         email = c1.text_input("Email address", placeholder="name@univ.jfn.ac.lk")
         name = c2.text_input("Name", placeholder="Optional")
-        role = c3.selectbox("Role", ["User", "Admin"])
+        role = c3.selectbox("Role", ["admin", "user"], format_func=auth.ROLE_LABELS.get)
         submitted = c4.form_submit_button("Add user", type="primary", width="stretch")
     if submitted:
         try:
-            password = auth.add_user(email, name, role.lower(), user["email"])
+            password = auth.add_user(email, name, role, user["email"])
             show_password_dialog(auth.normalize_email(email), password)
         except auth.AuthError as e:
             st.error(str(e))
@@ -1370,7 +1370,7 @@ def users_page():
                 {
                     "Email": u["email"],
                     "Name": u["name"],
-                    "Role": u["role"].capitalize(),
+                    "Role": auth.ROLE_LABELS[u["role"]],
                     "Status": user_status(u),
                     "Last sign-in": fmt_time(u["last_login_at"]),
                 }
@@ -1396,10 +1396,10 @@ def users_page():
         show_password_dialog(target["email"], auth.reset_password(target["id"], user["email"]))
 
     new_role = "user" if target["role"] == "admin" else "admin"
-    if c3.button(f"Make {new_role}", width="stretch", disabled=is_self):
+    if c3.button(f"Make {auth.ROLE_LABELS[new_role].lower()}", width="stretch", disabled=is_self):
         try:
             auth.set_role(target["id"], new_role, user["id"], user["email"])
-            flash(f"{target['email']} is now {'an admin' if new_role == 'admin' else 'a user'}.")
+            flash(f"{target['email']} is now {'an admin' if new_role == 'admin' else 'not an admin'}.")
             st.rerun()
         except auth.AuthError as e:
             st.error(str(e))
@@ -1481,7 +1481,7 @@ PAGES = {
     "activity": st.Page(activity_page, title="Activity", url_path="activity"),
     "password": st.Page(change_password_page, title="Change password", url_path="password"),
 }
-ADMIN_PAGES = ("missing", "setup", "users", "activity")
+ADMIN_PAGES = ("history", "missing", "setup", "users", "activity")
 
 
 def main():

@@ -28,7 +28,7 @@ If the same course, date and time was saved before, the app warns you before you
 | Scan | Everyone | Scan, review and save a sheet |
 | Missing | Admins | Timetabled sessions with no attendance saved yet. The nav shows the count |
 | Setup | Admins | Current academic year and semester; courses by level and stream; staff; which lecturers teach each course in each academic year; general settings (department name, low-attendance threshold, stream names) |
-| History | Everyone | Saved sessions, filtered by course and date, with present/absent counts and CSV download. Users see their own; admins can see everyone's |
+| History | Admins | Saved sessions, filtered by course and date, with present/absent counts and CSV download. Admins can show only their own or everyone's |
 | Users | Admins | Add users, reset passwords, change roles, disable and enable accounts |
 | Activity | Admins | Sign-ins, failed sign-ins, account changes and saved attendance, with CSV download |
 
@@ -119,7 +119,7 @@ Because the sheet changes during the semester, the app stores a copy of the time
 
 ## Accounts and security
 
-- **Adding users:** an admin enters an email address, an optional name and a role (`User` or `Admin`). The app shows a one-time password **once**; give it to the person yourself (the app does not send email). They must choose their own password at first sign-in.
+- **Adding users:** an admin enters an email address, an optional name and a role (`Admin` or `Not admin`). Not-admin users see only the Scan page. The app shows a one-time password **once**; give it to the person yourself (the app does not send email). They must choose their own password at first sign-in.
 - **Passwords:** at least 10 characters, mixing letters with numbers or symbols. Stored only as salted PBKDF2-SHA256 hashes (600,000 iterations), never as text.
 - **Lockout:** after 5 wrong passwords in a row an account is locked for 15 minutes. An admin can unlock it at once with **Reset password**.
 - **Disabling:** accounts are disabled, not deleted, so history and the activity log stay complete. A disabled user is signed out on their next click.
