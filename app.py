@@ -898,56 +898,48 @@ def missing_page(report: dict):
         return
 
     cutoff = report["cutoff"]
+    missing = report["missing"]
     page_title(
         "Missing attendance",
-        f"Timetabled sessions from {report['start_date']:%d/%m/%Y} to {cutoff:%a %d/%m/%Y, %I:%M %p} "
-        f"with no attendance saved &middot; {report['academic_year']} Semester {report['semester']}",
+        f"Timetabled sessions with no attendance saved, up to {cutoff:%a %d/%m/%Y, %I:%M %p} &middot; "
+        f"{report['academic_year']} Semester {report['semester']}. A session leaves this list once its "
+        "attendance is saved.",
     )
     for w in report["warnings"]:
         st.warning(w)
 
-    missing = report["missing"]
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Missing", len(missing))
-    m2.metric("Sessions so far", report["expected_count"])
-    m3.metric("Recorded or not held", report["expected_count"] - len(missing))
-
-    with st.container(horizontal=True):
-        if st.button("Refresh", icon=":material/refresh:"):
+    with st.container(horizontal=True, vertical_alignment="center"):
+        groups = sorted({g for m in missing for g in m["groups"]}, key=lambda g: (g[0], "SGMX".find(g[1])))
+        group = (st.segmented_control("Level", ["All"] + groups, default="All", key="missing_group",
+                                      label_visibility="collapsed") or "All") if missing else "All"
+        if st.button("Refresh", icon=":material/refresh:", type="tertiary"):
             refresh_missing(reload_timetable=True)
             st.rerun()
 
-    if missing:
-        groups = sorted({g for m in missing for g in m["groups"]}, key=lambda g: (g[0], "SGMX".find(g[1])))
-        group = st.segmented_control("Level", ["All"] + groups, default="All", key="missing_group") or "All"
-        shown = [m for m in missing if group == "All" or group in m["groups"]]
+    shown = [m for m in missing if group == "All" or group in m["groups"]]
+    if not shown:
+        st.success("All timetabled sessions so far have attendance saved.")
+    else:
+        by_day: dict[date, list[dict]] = {}
+        for m in sorted(shown, key=lambda m: (m["date"], m["start"]), reverse=True):  # most recent day first
+            by_day.setdefault(m["date"], []).append(m)
+        st.caption(f"{len(shown)} missing on {len(by_day)} day{'s' if len(by_day) != 1 else ''}")
+        for i, (day, items) in enumerate(by_day.items()):
+            with st.expander(f"**{day:%a %d/%m/%Y}** · {len(items)} missing", expanded=i < 3):
+                for j, m in enumerate(sorted(items, key=lambda m: m["start"])):
+                    missing_row(f"miss_{day:%Y%m%d}_{j}", m)
+                if len(items) > 1 and st.button("Delete all for this day", key=f"miss_del_day_{day:%Y%m%d}",
+                                                type="tertiary", icon=":material/delete_sweep:"):
+                    delete_missing(items)
+
         table = pd.DataFrame([
             {"Date": m["date"].strftime("%d/%m/%Y"), "Day": m["date"].strftime("%a"), "Time": m["time"],
              "Timetable": m["label"], "Course": m["courses"], "Title": m["titles"], "Lecturer": m["lecturer_name"]}
             for m in shown
         ])
-        event = st.dataframe(table, hide_index=True, width="stretch", on_select="rerun",
-                             selection_mode="multi-row", key=f"missing_table_{group}",
-                             column_config={"Day": st.column_config.TextColumn(width="small"),
-                                            "Time": st.column_config.TextColumn(width="small")})
         st.download_button("Download CSV", table.to_csv(index=False).encode("utf-8"),
                            file_name=f"missing_attendance_{cutoff:%Y-%m-%d}.csv", mime="text/csv",
-                           icon=":material/download:")
-
-        selected = [shown[i] for i in event.selection.rows]
-        st.markdown("**Sessions that did not take place**")
-        st.caption("Select rows above, then mark them as not held (for example cancelled or rescheduled). "
-                   "They will no longer be reported.")
-        c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
-        reason = c1.text_input("Reason", placeholder="e.g. Lecture cancelled", key="not_held_reason")
-        if c2.button(f"Mark {len(selected)} as not held", disabled=not selected, width="stretch"):
-            timetable.add_exemptions([(m["date"], m["label"], m["time"]) for m in selected],
-                                     reason.strip() or "Not held", current_user()["email"])
-            refresh_missing()
-            flash(f"Marked {len(selected)} session(s) as not held.")
-            st.rerun()
-    else:
-        st.success("All timetabled sessions so far have attendance saved.")
+                           icon=":material/download:", type="tertiary")
 
     if report["unresolved"]:
         with st.expander(f"Timetable entries not checked ({len(report['unresolved'])})"):
@@ -960,9 +952,35 @@ def missing_page(report: dict):
     exemptions_list(report["start_date"])
 
 
+def missing_row(key: str, m: dict):
+    """One missing session: what it is, a link to scan it from the timetable, and Delete."""
+    c1, c2, c3 = st.columns([6, 2, 2], vertical_alignment="center")
+    course = m["courses"] or m["label"]
+    detail = " · ".join(x for x in (m["titles"], m["lecturer_name"]) if x)
+    c1.markdown(f"**{m['time']}** &middot; {course}" + (f"  \n<small>{detail}</small>" if detail else ""),
+                unsafe_allow_html=True)
+    if c2.button("Scan", key=f"{key}_scan", icon=":material/document_scanner:", width="stretch"):
+        clear_scan()
+        st.session_state.scan_mode = "timetable"
+        st.session_state.tt_day = m["date"]  # the timetable scan opens on this day
+        st.session_state.pop("tt_date", None)
+        st.switch_page(PAGES["scan"])
+    if c3.button("Delete", key=f"{key}_del", icon=":material/delete:", type="tertiary", width="stretch",
+                 help="Remove it from this list, e.g. a cancelled class. You can undo this under Deleted sessions."):
+        delete_missing([m])
+
+
+def delete_missing(items: list[dict]):
+    timetable.add_exemptions([(m["date"], m["label"], m["time"]) for m in items],
+                             "Deleted from the missing list", current_user()["email"])
+    refresh_missing()
+    flash(f"Deleted {len(items)} session{'s' if len(items) > 1 else ''} from the missing list.")
+    st.rerun()
+
+
 def holiday_form():
-    st.markdown("**Holidays and days without classes**")
-    with st.form("holiday_form", border=False, clear_on_submit=True):
+    with st.expander("Mark a holiday or day without classes"), \
+            st.form("holiday_form", border=False, clear_on_submit=True):
         c1, c2, c3 = st.columns([2, 3, 2], vertical_alignment="bottom")
         day = c1.date_input("Date", format="DD/MM/YYYY")
         reason = c2.text_input("Reason", placeholder="e.g. Poya day, university closed")
@@ -977,7 +995,7 @@ def exemptions_list(start: date):
     exemptions = timetable.list_exemptions(start)
     if not exemptions:
         return
-    with st.expander(f"Marked as not held ({len(exemptions)})"):
+    with st.expander(f"Deleted sessions and days without classes ({len(exemptions)})"):
         for e in exemptions:
             c1, c2 = st.columns([5, 1], vertical_alignment="center")
             what = "All classes" if e["course_code"] == "*" else f"{e['start_time']} · {e['course_code']}"

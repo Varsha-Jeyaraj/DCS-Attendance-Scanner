@@ -88,9 +88,11 @@ Each semester's timetable is read from its Google Sheet. Enter the sheet's **ID*
 At a set time each day (**Check every day at**, default 5:00 PM), the **Missing** page lists every timetabled class from the semester start date up to that moment that has no attendance saved. Until that time, it shows the list as of the previous day's check. Nothing is emailed; admins see the count in the top bar.
 
 - A class counts as recorded when attendance is saved on that date for one of its courses. The start time doesn't have to match exactly. For a joint class such as `1G & 1S · AR`, attendance saved under either course counts.
-- **Mark as not held:** select classes that were cancelled or moved and give a reason. They are no longer reported.
-- **Mark day as no classes:** for holidays and closures; every class that day is skipped.
-- Both can be undone under **Marked as not held**. Every change is in the Activity log.
+- The list is grouped by day, most recent first. Each session has **Scan**, which opens the timetable scan for that day, and **Delete**, for a class that was cancelled or moved. A day with several sessions also has **Delete all for this day**.
+- A session leaves the list by itself once its attendance is saved.
+- **Mark a holiday or day without classes:** for holidays and closures; every class that day is skipped.
+- Deletions and days without classes can be undone under **Deleted sessions and days without classes**. Every change is in the Activity log.
+- Department activity slots (e.g. `DCS Activities`, or `DCS` as the lecturer) and breaks are not classes, so they are never listed.
 
 ### How the timetable is read
 
@@ -104,6 +106,7 @@ The app reads the department's timetable grid as it is:
 | Lecturer | `AR`, `EYAC`, `SSh`, `STJ (Emer)` | Timetable initials; a note in brackets picks a course by its title |
 | Venue | `CSL 1 & 2` | Not used |
 | Breaks | `LUNCH BREAK`, `Interval` | Skipped without a warning |
+| Activities | `DCS Activities`, lecturer `DCS` | Skipped: not a class |
 
 The timetable has no course codes, so a class is matched to a course through the lecturer: the course of the class's group (or groups) that the lecturer with those **initials** teaches that year. For this to work:
 

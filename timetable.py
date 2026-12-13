@@ -46,7 +46,9 @@ _GROUP_RE = re.compile(r"([1-4])\s*([SGMX])\b", re.I)
 _GROUP_CELL_RE = re.compile(r"^(?:[1-4]\s*[SGMX]\b|&|/|,|\band\b|\(\s*[TP]\s*\)|\s)+$", re.I)
 _KIND_RE = re.compile(r"\(\s*([TP])\s*\)", re.I)
 _CODE_RE = re.compile(r"\b([A-Z]{3})\s?(\d{3})\s?([SGMX])\s?(\d{1,2})(?![A-Z0-9])", re.I)
-_BREAK_RE = re.compile(r"\b(lunch|break|interval|recess)\b", re.I)  # e.g. "LUNCH BREAK": no class, no warning
+# Slots that are not classes: skipped without a warning, and never reported as missing.
+_BREAK_RE = re.compile(r"\b(lunch|break|interval|recess)\b", re.I)  # e.g. "LUNCH BREAK"
+_ACTIVITY_RE = re.compile(r"\b(activit(y|ies)|DCS)\b", re.I)  # e.g. "DCS Activities", "1G & 1S · DCS"
 _LECTURER_RE = re.compile(r"^([A-Za-z]{1,8})\s*(?:\((.*)\))?\s*$")
 _SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9_-]+)")
 _MAX_ROWS_PER_SLOT = 12
@@ -72,6 +74,11 @@ class Entry:
     def start_time(self) -> time:
         h, m = self.start.split(":")
         return time(int(h), int(m))
+
+    @property
+    def is_activity(self) -> bool:
+        """A department activities slot (e.g. lecturer "DCS"), not a class; also in copies stored earlier."""
+        return bool(_ACTIVITY_RE.search(f"{self.lecturer} {self.note}"))
 
     @property
     def label(self) -> str:
@@ -213,6 +220,8 @@ def parse_grid(values: list[list[str]], tab: str = "") -> tuple[list[Entry], lis
                 continue
             t = time_of_row[r]
             where = f"{tab}: {DAYS[day]} {format_time(t)}"
+            if _ACTIVITY_RE.search(" ".join(values[:2])):
+                continue  # department activities, not a class
             groups, kind = parse_groups(values[0])
             codes = _codes(" ".join(values))
             if not groups and not codes:
@@ -361,7 +370,7 @@ def expected_sessions(all_versions, start: date, end: Optional[date], cutoff: da
     d = start
     while d <= last:
         for e in _version_for(d, all_versions):
-            if e.day != d.weekday():
+            if e.day != d.weekday() or e.is_activity:
                 continue
             if datetime.combine(d, e.start_time, tzinfo=cutoff.tzinfo) > cutoff:
                 continue
