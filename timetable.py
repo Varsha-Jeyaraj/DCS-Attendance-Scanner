@@ -183,7 +183,10 @@ def parse_grid(values: list[list[str]], tab: str = "") -> tuple[list[Entry], lis
     in_block = {c for _, cols in blocks for c in cols}
 
     # The time column, and each row's time slot (time cells are merged down several rows).
-    rows = range(header + 1, len(grid))
+    # The day headings repeated under the grid end it: below them is only the key to the initials
+    # ("AR - Prof. A. Ramanan") and links, not classes.
+    end = next((r for r in range(header + 1, len(grid)) if days_in_row(r) >= 2), len(grid))
+    rows = range(header + 1, end)
     time_col = max((c for c in range(width) if c not in in_block),
                    key=lambda c: sum(1 for r in rows if parse_time_label(grid[r][c])), default=None)
     if time_col is None or not any(parse_time_label(grid[r][time_col]) for r in rows):

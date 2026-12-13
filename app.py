@@ -923,7 +923,11 @@ def missing_page(report: dict):
         by_day: dict[date, list[dict]] = {}
         for m in sorted(shown, key=lambda m: (m["date"], m["start"]), reverse=True):  # most recent day first
             by_day.setdefault(m["date"], []).append(m)
-        st.caption(f"{len(shown)} missing on {len(by_day)} day{'s' if len(by_day) != 1 else ''}")
+        with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+            st.caption(f"{len(shown)} missing on {len(by_day)} day{'s' if len(by_day) != 1 else ''}")
+            if st.button(f"Delete all {len(shown)}" + ("" if group == "All" else f" of {group}"),
+                         key="miss_del_all", type="tertiary", icon=":material/delete_sweep:"):
+                confirm_delete_missing_dialog(shown)
         for i, (day, items) in enumerate(by_day.items()):
             with st.expander(f"**{day:%a %d/%m/%Y}** · {len(items)} missing", expanded=i < 3):
                 for j, m in enumerate(sorted(items, key=lambda m: m["start"])):
@@ -968,6 +972,19 @@ def missing_row(key: str, m: dict):
     if c3.button("Delete", key=f"{key}_del", icon=":material/delete:", type="tertiary", width="stretch",
                  help="Remove it from this list, e.g. a cancelled class. You can undo this under Deleted sessions."):
         delete_missing([m])
+
+
+@st.dialog("Delete from the missing list")
+def confirm_delete_missing_dialog(items: list[dict]):
+    days = len({m["date"] for m in items})
+    st.write(f"Delete all {len(items)} sessions on {days} day{'s' if days != 1 else ''} from the missing list? "
+             "Use this to clear sessions that will not be entered, e.g. from before the app was in use. "
+             "You can restore them under **Deleted sessions and days without classes**.")
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        if st.button("Cancel"):
+            st.rerun()
+        if st.button(f"Delete {len(items)}", type="primary"):
+            delete_missing(items)
 
 
 def delete_missing(items: list[dict]):
