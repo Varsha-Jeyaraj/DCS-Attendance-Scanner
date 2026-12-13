@@ -46,6 +46,7 @@ _GROUP_RE = re.compile(r"([1-4])\s*([SGMX])\b", re.I)
 _GROUP_CELL_RE = re.compile(r"^(?:[1-4]\s*[SGMX]\b|&|/|,|\band\b|\(\s*[TP]\s*\)|\s)+$", re.I)
 _KIND_RE = re.compile(r"\(\s*([TP])\s*\)", re.I)
 _CODE_RE = re.compile(r"\b([A-Z]{3})\s?(\d{3})\s?([SGMX])\s?(\d{1,2})(?![A-Z0-9])", re.I)
+_BREAK_RE = re.compile(r"\b(lunch|break|interval|recess)\b", re.I)  # e.g. "LUNCH BREAK": no class, no warning
 _LECTURER_RE = re.compile(r"^([A-Za-z]{1,8})\s*(?:\((.*)\))?\s*$")
 _SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9_-]+)")
 _MAX_ROWS_PER_SLOT = 12
@@ -214,6 +215,10 @@ def parse_grid(values: list[list[str]], tab: str = "") -> tuple[list[Entry], lis
             where = f"{tab}: {DAYS[day]} {format_time(t)}"
             groups, kind = parse_groups(values[0])
             codes = _codes(" ".join(values))
+            if not groups and not codes:
+                if values[0] and not _BREAK_RE.search(values[0]):
+                    warnings.append(f"{where}: could not read the group '{values[0]}'.")
+                continue
             lecturer = note = ""
             if len(values) > 1 and values[1]:
                 m = _LECTURER_RE.match(values[1])
@@ -221,10 +226,6 @@ def parse_grid(values: list[list[str]], tab: str = "") -> tuple[list[Entry], lis
                     lecturer, note = m.group(1), (m.group(2) or "").strip()
                 else:
                     warnings.append(f"{where}: could not read the lecturer '{values[1]}'.")
-            if not groups and not codes:
-                if values[0]:
-                    warnings.append(f"{where}: could not read the group '{values[0]}'.")
-                continue
             if not kind:
                 kind = "Practical" if re.search(r"\b(practical|prac|lab)\b", " ".join(values), re.I) else "Theory"
             entry = Entry(day, t.strftime("%H:%M"), groups, lecturer, note, kind, codes, tab)

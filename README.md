@@ -103,6 +103,7 @@ The app reads the department's timetable grid as it is:
 | Group | `1S`, `1G & 1S`, `3S/3M`, `2 S (T)`, `4X(P)` | Level and stream; `(P)` practical, `(T)` theory |
 | Lecturer | `AR`, `EYAC`, `SSh`, `STJ (Emer)` | Timetable initials; a note in brackets picks a course by its title |
 | Venue | `CSL 1 & 2` | Not used |
+| Breaks | `LUNCH BREAK`, `Interval` | Skipped without a warning |
 
 The timetable has no course codes, so a class is matched to a course through the lecturer: the course of the class's group (or groups) that the lecturer with those **initials** teaches that year. For this to work:
 
@@ -110,6 +111,8 @@ The timetable has no course codes, so a class is matched to a course through the
 2. Each course has its lecturers on **Setup → Course lecturers** for the academic year.
 
 If a lecturer teaches several courses for the same group, any of them counts, unless a note narrows it down (`STJ (Emer)` → *Emerging Trends in Computer Science*). A cell that contains a course code (`CSC101S3`) is used directly.
+
+A class shared by several groups (`3G & 3S`) is scanned with one sheet per group: on the Scan page, choose each group's course and add the sheet that group signed. Each sheet is saved in its own course's tab, and a missing tab is created from that sheet's students, so this works the first time too. If both groups had the same course, choose it for each; their sheets are saved together.
 
 The same group and lecturer in consecutive slots is one class (a two- or three-hour lecture or practical), counted at its first slot.
 
